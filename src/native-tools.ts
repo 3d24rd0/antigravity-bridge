@@ -57,7 +57,8 @@ export function mapAgyToolToNative(
 	args: Record<string, unknown>,
 ): NativeToolCall | undefined {
 	switch (tool) {
-		case "view_file": {
+		case "view_file":
+		case "read_file": {
 			if (!onlyKeys(args, [...VIEW_PATH_KEYS, ...START_LINE_KEYS, ...END_LINE_KEYS])) {
 				return undefined;
 			}

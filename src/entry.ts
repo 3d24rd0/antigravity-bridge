@@ -1107,6 +1107,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		}
 	});
 	pi.on("session_shutdown", async () => {
+		try {
 		// The UI is going away; a later auth-url must fall back to stderr
 		// instead of toasting into a dead UI (where it would be lost).
 		activeUi = null;
@@ -1137,6 +1138,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				/* best effort */
 			}
 			gateScriptPath = null;
+		}
+		} finally {
+			await store.flush();
 		}
 	});
 
