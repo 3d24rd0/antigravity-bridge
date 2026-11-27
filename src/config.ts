@@ -626,10 +626,13 @@ export function saveConfig(patch: Partial<AgyConfig>, configPath: string = defau
 	// parseWarnings is loadConfig's in-memory field: never persisted (a hand
 	// editor's junk value stays exactly as written on disk). A raw file that
 	// carried a stale parseWarnings key must not round-trip either.
-	const persisted = next as Partial<AgyConfig> & { parseWarnings?: readonly string[] };
-	delete persisted.parseWarnings;
-	if (patch.turnTimeoutMin === undefined && file.turnTimeoutMin === undefined) delete persisted.turnTimeoutMin;
+	delete next.parseWarnings;
+	const persisted: Partial<AgyConfig> = { ...next };
+	if (patch.turnTimeoutMin === undefined && file.turnTimeoutMin === undefined) {
+		delete persisted.turnTimeoutMin;
+		next.turnTimeoutMin = defaultTurnTimeoutMin();
+	}
 	fs.mkdirSync(path.dirname(configPath), { recursive: true });
 	atomicWrite(configPath, JSON.stringify(persisted, null, 2) + "\n", 0o600);
-	return loadConfig(configPath);
+	return next;
 }

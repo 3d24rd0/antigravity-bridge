@@ -55,7 +55,10 @@ test("linked config saves preserve target and do not bake timeout environment", 
 	try {
 		fs.writeFileSync(target, '{}'); fs.symlinkSync(target, p);
 		process.env.AGY_TURN_TIMEOUT_MIN = "37";
-		assert.equal(saveConfig({ mode: "plan" }, p).turnTimeoutMin, 37);
+		stubTTY(false, () => {
+			assert.equal(saveConfig({ mode: "plan" }, p).turnTimeoutMin, 20);
+			assert.equal(loadConfig(p).turnTimeoutMin, 37);
+		});
 		assert.equal(fs.lstatSync(p).isSymbolicLink(), true);
 		const stored = JSON.parse(fs.readFileSync(target, "utf8"));
 		assert.equal(stored.mode, "plan");
