@@ -140,7 +140,7 @@ export interface AcpConnectionOptions {
 	 *  "auto" selects the first allow option; "deny" consults the human
 	 *  handler (parking) or fail-closes to the first reject option. Absent =
 	 *  deny (fail closed). */
-	permissions?: () => "auto" | "deny";
+	permissions?: () => "auto" | "deny" | "gate";
 	/** Human gate for "deny"-policy turns. The request is PARKED: the JSON-RPC
 	 *  reply waits until the handler settles. The returned optionId is
 	 *  validated against the server's options; undefined/null deny. Absent =
@@ -553,7 +553,7 @@ export class AcpConnection {
 		// Always-memory needs a stable identity: the title. Without one, every
 		// untitled call would collapse onto one key and inherit its answer.
 		const memKey = params?.toolCall?.title ? `${params.toolCall.kind ?? ""}|${params.toolCall.title}` : undefined;
-		const remembered = memKey !== undefined ? this.#permissionMemory.get(memKey) : undefined;
+		const remembered = policy !== "gate" && memKey !== undefined ? this.#permissionMemory.get(memKey) : undefined;
 		if (remembered !== undefined && options.some((o) => o.optionId === remembered)) {
 			this.#opts.log("permission", { optionId: remembered, policy: "memory" });
 			return Promise.resolve({ outcome: { outcome: "selected", optionId: remembered } });
@@ -598,7 +598,7 @@ export class AcpConnection {
 						settle(denyId, "dialog-deny");
 						return;
 					}
-					if (chosen.kind === "allow_always" || chosen.kind === "reject_always") {
+					if (policy !== "gate" && (chosen.kind === "allow_always" || chosen.kind === "reject_always")) {
 						if (memKey !== undefined) this.#permissionMemory.set(memKey, chosen.optionId);
 					}
 					settle(chosen.optionId, "dialog");

@@ -367,7 +367,7 @@ async function handle(msg) {
         streaming = false;
         return;
       }
-      if (scenario === "permission" || scenario === "permission-twice" || scenario === "permission-late") {
+      if (scenario === "permission" || scenario === "permission-twice" || scenario === "permission-late" || scenario === "permission-no-reject") {
         send({
           jsonrpc: "2.0",
           id: 100,
@@ -375,7 +375,7 @@ async function handle(msg) {
           params: {
             sessionId,
             toolCall: { toolCallId: "t1", kind: "edit", status: "pending", title: "Run create_file?" },
-            options: [
+            options: scenario === "permission-no-reject" ? [{ optionId: "allow", kind: "allow_once" }] : [
               { optionId: "allow", name: "Allow", kind: "allow_once" },
               { optionId: "always", name: "Always allow", kind: "allow_always" },
               { optionId: "deny", name: "Deny", kind: "reject_once" },

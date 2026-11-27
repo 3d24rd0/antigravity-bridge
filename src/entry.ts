@@ -352,7 +352,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		// to the same synchronous allow; everything else opens a dialog (esc
 		// and headless deny fail-closed) under the shared dialog lock.
 		permissionPolicy: () => (loadConfig().approvals.mode === "allow" ? "auto" : "deny"),
+		gateActive: () => resolveGateMode(loadConfig().approvals.gateMode, detectPermissionGateExtensions()) !== "off",
 		onPermissionRequest: async (req, ctx) => {
+			if (loadConfig().approvals.mode === "allow") return req.options.find((o) => o.kind?.startsWith("allow"))?.optionId;
 			const ui = activeUi;
 			if (loadConfig().approvals.mode === "deny" || !ui) return undefined;
 			return await withDialogLock(async () => {

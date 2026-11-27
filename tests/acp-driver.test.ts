@@ -38,6 +38,7 @@ async function runDriver(
 		skipPermissions?: boolean;
 		usageEstimate?: "estimate" | "direct" | "off";
 		onPermissionRequest?: AcpPermissionHandler;
+		gateActive?: () => boolean;
 		permissionParkMs?: number;
 		signal?: AbortSignal;
 		log?: (msg: string, data?: unknown) => void;
@@ -59,6 +60,7 @@ async function runDriver(
 		extraEnv: { ACP_FAKE_SCENARIO: scenario, ACP_FAKE_LOG: logPath },
 		usageEstimate: opts.usageEstimate,
 		onPermissionRequest: opts.onPermissionRequest,
+		gateActive: opts.gateActive,
 		permissionParkMs: opts.permissionParkMs,
 		log: opts.log ?? (() => {}),
 	});
@@ -305,6 +307,45 @@ describe("acp/driver session reuse", () => {
 });
 
 describe("acp/driver permission policy", () => {
+	test("active gate handles native permissions even when skipping permissions", async () => {
+		let calls = 0;
+		const run = await tracked("permission", {
+			skipPermissions: true,
+			gateActive: () => true,
+			onPermissionRequest: async () => { calls++; return "deny"; },
+		});
+		assert.equal((await run.handle.outcome).status, "OK");
+		assert.equal(calls, 1);
+		const answer = (sentRequests(run._logPath) as Array<{ _permissionAnswer?: string }>).find((r) => r._permissionAnswer !== undefined);
+		assert.equal(answer?._permissionAnswer, "deny");
+	});
+	test("newly active gate does not reuse an earlier allow-always decision", async () => {
+		let active = false;
+		let calls = 0;
+		const run = await tracked("permission-twice", {
+			skipPermissions: false,
+			gateActive: () => active,
+			onPermissionRequest: async () => { calls++; if (calls === 1) { active = true; return "always"; } return "deny"; },
+		});
+		assert.equal((await run.handle.outcome).status, "OK");
+		assert.equal(calls, 2);
+		assert.deepEqual((sentRequests(run._logPath) as Array<{ _permissionAnswer?: string }>).filter((r) => r._permissionAnswer !== undefined).map((r) => r._permissionAnswer), ["always", "deny"]);
+	});
+
+	test("active gate without a handler denies despite skipPermissions", async () => {
+		const run = await tracked("permission", { skipPermissions: true, gateActive: () => true });
+		assert.equal((await run.handle.outcome).status, "OK");
+		const answer = (sentRequests(run._logPath) as Array<{ _permissionAnswer?: string }>).find((r) => r._permissionAnswer !== undefined);
+		assert.equal(answer?._permissionAnswer, "deny");
+	});
+
+	test("active gate cancels when no handler or reject option is available", async () => {
+		const run = await tracked("permission-no-reject", { skipPermissions: true, gateActive: () => true });
+		assert.equal((await run.handle.outcome).status, "OK");
+		const response = (sentRequests(run._logPath) as Array<{ id?: number; result?: { outcome?: { outcome?: string } } }>).find((r) => r.id === 100 && r.result);
+		assert.equal(response?.result?.outcome?.outcome, "cancelled");
+	});
+
 	test("request_permission is answered in-connection with allow when skipPermissions", async () => {
 		const run = await tracked("permission", { prompt: "make the file" });
 		const outcome = await run.handle.outcome;
