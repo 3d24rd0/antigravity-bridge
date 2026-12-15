@@ -147,6 +147,114 @@ test("mcp-server: no stale config before start", () => {
 	assert.equal(bridgeMcpConfigExists(), fs.existsSync(bridgeMcpConfigPathForTest()));
 });
 
+test("mcp-server: addDirConfig: false skips writing bridge config dir", async () => {
+	const r = await startMcpServer(fakeDeps(), { addDirConfig: false });
+	assert.equal(r.ok, true);
+	handle = r.handle!;
+	assert.equal(bridgeMcpConfigExists(), false);
+	await handle.close();
+	handle = null;
+	assert.equal(bridgeMcpConfigExists(), false);
+});
+
+test("mcp-server: addRoute isolates per-session tokens and remove() revokes only that route", async () => {
+	const calls: string[] = [];
+	const approvals: string[] = [];
+	const r = await startMcpServer(
+		fakeDeps({
+			listTools: () => [{ name: "primary_tool", description: "p", inputSchema: { type: "object", properties: {} } }],
+			onToolCall: async (_id, name) => {
+				calls.push(`primary:${name}`);
+				return { content: [{ type: "text", text: "from-primary" }], isError: false };
+			},
+			onApproval: (ticket) => {
+				approvals.push("primary");
+				handle!.approvals.resolve(ticket, { allow: true });
+			},
+		}),
+	);
+	assert.equal(r.ok, true);
+	handle = r.handle!;
+
+	const routeA = handle.addRoute(
+		fakeDeps({
+			listTools: () => [{ name: "tool_a", description: "a", inputSchema: { type: "object", properties: {} } }],
+			onToolCall: async (_id, name) => {
+				calls.push(`a:${name}`);
+				return { content: [{ type: "text", text: "from-a" }], isError: false };
+			},
+			onApproval: (ticket) => {
+				approvals.push("a");
+				handle!.approvals.resolve(ticket, { allow: false, reason: "denied-by-a" });
+			},
+		}),
+	);
+	const routeB = handle.addRoute(
+		fakeDeps({
+			listTools: () => [{ name: "tool_b", description: "b", inputSchema: { type: "object", properties: {} } }],
+			onToolCall: async (_id, name) => {
+				calls.push(`b:${name}`);
+				return { content: [{ type: "text", text: "from-b" }], isError: false };
+			},
+		}),
+	);
+
+	assert.notEqual(routeA.token, handle.token);
+	assert.notEqual(routeB.token, handle.token);
+	assert.notEqual(routeA.token, routeB.token);
+
+	const mcpUrl = `http://127.0.0.1:${handle.port}/mcp`;
+	const rpc = async (token: string, method: string, params: Record<string, unknown> = {}) => {
+		const res = await fetch(mcpUrl, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				accept: "application/json, text/event-stream",
+				[TOKEN_HEADER]: token,
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+		});
+		if (res.status !== 200) return { status: res.status, result: null };
+		const text = await res.text();
+		const dataLine = text.split("\n").find((l) => l.startsWith("data:"));
+		const payload = dataLine ? (JSON.parse(dataLine.slice(5).trim()) as { result?: unknown }) : {};
+		return { status: res.status, result: payload.result ?? null };
+	};
+
+	// tools/list dispatches per token
+	const listPrimary = await rpc(handle.token, "tools/list");
+	const listA = await rpc(routeA.token, "tools/list");
+	const listB = await rpc(routeB.token, "tools/list");
+	assert.deepEqual((listPrimary.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name), ["primary_tool"]);
+	assert.deepEqual((listA.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name), ["tool_a"]);
+	assert.deepEqual((listB.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name), ["tool_b"]);
+
+	// tools/call dispatches per token
+	await rpc(handle.token, "tools/call", { name: "primary_tool", arguments: {} });
+	await rpc(routeA.token, "tools/call", { name: "tool_a", arguments: {} });
+	assert.deepEqual(calls, ["primary:primary_tool", "a:tool_a"]);
+
+	// /approval dispatches per token
+	const approvalRes = await fetch(`http://127.0.0.1:${handle.port}/approval`, {
+		method: "POST",
+		headers: { "content-type": "application/json", [TOKEN_HEADER]: routeA.token },
+		body: JSON.stringify({ toolCall: { name: "run_command", args: { command: "echo hi" } } }),
+	});
+	assert.equal(approvalRes.status, 200);
+	const { ticket } = (await approvalRes.json()) as { ticket: string };
+	const pollRes = await fetch(`http://127.0.0.1:${handle.port}/approval/${ticket}`, {
+		headers: { [TOKEN_HEADER]: routeA.token },
+	});
+	assert.deepEqual(await pollRes.json(), { decision: "deny", reason: "denied-by-a" });
+	assert.deepEqual(approvals, ["a"]);
+
+	// Revoking routeA rejects routeA (403) while primary and routeB stay alive
+	routeA.remove();
+	assert.equal((await rpc(routeA.token, "tools/list")).status, 403);
+	assert.equal((await rpc(handle.token, "tools/list")).status, 200);
+	assert.equal((await rpc(routeB.token, "tools/list")).status, 200);
+});
+
 function bridgeMcpConfigPathForTest(): string {
 	return path.join(bridgeMcpConfigDir(), ".agents", "mcp_config.json");
 }
