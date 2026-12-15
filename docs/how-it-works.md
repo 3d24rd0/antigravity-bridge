@@ -282,6 +282,10 @@ long run cannot grow memory. `session_shutdown` kills in-flight runs silently
 (`/new`, `/resume`, `/fork`, `/reload` all fire it), and `print`/`json` mode
 refuses background because the process exits before the wake could arrive. The
 MCP-suppression window spans the whole run and releases once, at run end.
+The cross-process suppression marker is best effort: a failed marker write emits
+an error warning on stderr but does not interrupt acquire, release, or healing.
+An unresolved marker symlink is left intact. A failed marker can weaken
+cross-process coordination; the MCP config's disabled flags remain the gate.
 
 ## Runtime data
 

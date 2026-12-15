@@ -20,6 +20,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { bridgeDir } from "./config.js";
+import { atomicWrite } from "./atomic-write.js";
 
 /** Name convention for the bridge's per-pid server entries. */
 export function bridgeServerName(pid: number): string {
@@ -63,9 +64,7 @@ function writeConfig(file: string, config: McpConfig): void {
 	// headers, and it lives in the USER'S global agy config (audit 2026-09-07:
 	// it previously landed at the umask default, typically world-readable).
 	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-	const tmp = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
-	fs.renameSync(tmp, file);
+	atomicWrite(file, JSON.stringify(config, null, 2) + "\n", 0o600);
 }
 
 /** Register (or refresh) the bridge's per-pid server entry. Foreign servers
@@ -181,9 +180,7 @@ function readSuppressionMarker(file: string): SuppressionMarker {
 
 function writeSuppressionMarker(file: string, marker: SuppressionMarker): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-	const tmp = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, JSON.stringify(marker, null, 2) + "\n", { mode: 0o600 });
-	fs.renameSync(tmp, file);
+	atomicWrite(file, JSON.stringify(marker, null, 2) + "\n", 0o600);
 }
 
 function delegatorLive(pid: string, entry: { since?: number } | undefined, isAlive: (pid: number) => boolean, now: number): boolean {
@@ -213,9 +210,8 @@ function hasLiveDelegator(marker: SuppressionMarker, isAlive: (pid: number) => b
 function bestEffortWriteMarker(file: string, marker: SuppressionMarker): void {
 	try {
 		writeSuppressionMarker(file, marker);
-	} catch {
-		// Coordination hint only; a failed write must never break a release or
-		// a heal. The disabled flags in mcp_config.json remain the gate.
+	} catch (err) {
+		console.warn(`antigravity: suppression marker write failed (${file}): ${String(err)}`);
 	}
 }
 

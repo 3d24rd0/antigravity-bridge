@@ -352,7 +352,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		// to the same synchronous allow; everything else opens a dialog (esc
 		// and headless deny fail-closed) under the shared dialog lock.
 		permissionPolicy: () => (loadConfig().approvals.mode === "allow" ? "auto" : "deny"),
+		gateActive: () => resolveGateMode(loadConfig().approvals.gateMode, detectPermissionGateExtensions()) !== "off",
 		onPermissionRequest: async (req, ctx) => {
+			if (loadConfig().approvals.mode === "allow") return req.options.find((o) => o.kind?.startsWith("allow"))?.optionId;
 			const ui = activeUi;
 			if (loadConfig().approvals.mode === "deny" || !ui) return undefined;
 			return await withDialogLock(async () => {
@@ -1105,6 +1107,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		}
 	});
 	pi.on("session_shutdown", async () => {
+		try {
 		// The UI is going away; a later auth-url must fall back to stderr
 		// instead of toasting into a dead UI (where it would be lost).
 		activeUi = null;
@@ -1135,6 +1138,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				/* best effort */
 			}
 			gateScriptPath = null;
+		}
+		} finally {
+			await store.flush();
 		}
 	});
 

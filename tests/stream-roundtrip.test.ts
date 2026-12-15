@@ -87,6 +87,13 @@ test("toPiUsage: a step without input_tokens keeps the known input count", () =>
 	assert.equal(usage.totalTokens, 510);
 });
 
+test("native mapping: read_file matches view_file validation and mapping", () => {
+	assert.deepEqual(mapAgyToolToNative("read_file", { path: "/x", StartLine: 3, EndLine: 9 }), { tool: "read", args: { path: "/x", offset: 3, limit: 7 } });
+	for (const args of [{ path: "/x", extra: 1 }, { path: "/x", EndLine: 9 }, { path: "/x", StartLine: 9, EndLine: 3 }, {}]) {
+		assert.equal(mapAgyToolToNative("read_file", args), undefined);
+	}
+});
+
 test("native mapping: view_file becomes read with offset/limit", () => {
 	const m = mapAgyToolToNative("view_file", { path: "/x", StartLine: 3, EndLine: 9 });
 	assert.deepEqual(m, { tool: "read", args: { path: "/x", offset: 3, limit: 7 } });

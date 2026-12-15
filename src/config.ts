@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { normalizeAgyAgentName } from "./agents.js";
+import { atomicWrite } from "./atomic-write.js";
 
 /** pi's agent dir (env override PI_CODING_AGENT_DIR, else ~/.pi/agent); every
  *  bridge-owned path derives from it AT CALL TIME so isolated or rebranded pi
@@ -625,21 +626,13 @@ export function saveConfig(patch: Partial<AgyConfig>, configPath: string = defau
 	// parseWarnings is loadConfig's in-memory field: never persisted (a hand
 	// editor's junk value stays exactly as written on disk). A raw file that
 	// carried a stale parseWarnings key must not round-trip either.
-	const persisted = next as Partial<AgyConfig> & { parseWarnings?: readonly string[] };
-	delete persisted.parseWarnings;
-	const dir = path.dirname(configPath);
-	fs.mkdirSync(dir, { recursive: true });
-	const tmp = `${configPath}.${process.pid}.tmp`;
-	try {
-		fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
-		fs.renameSync(tmp, configPath);
-	} catch (err) {
-		try {
-			fs.unlinkSync(tmp);
-		} catch {
-			/* nothing to clean */
-		}
-		throw err;
+	delete next.parseWarnings;
+	const persisted: Partial<AgyConfig> = { ...next };
+	if (patch.turnTimeoutMin === undefined && file.turnTimeoutMin === undefined) {
+		delete persisted.turnTimeoutMin;
+		next.turnTimeoutMin = defaultTurnTimeoutMin();
 	}
+	fs.mkdirSync(path.dirname(configPath), { recursive: true });
+	atomicWrite(configPath, JSON.stringify(persisted, null, 2) + "\n", 0o600);
 	return next;
 }

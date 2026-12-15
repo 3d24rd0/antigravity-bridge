@@ -49,6 +49,37 @@ function stubTTY(value: boolean | undefined, run: () => void): void {
 	}
 }
 
+test("linked config saves preserve target and do not bake timeout environment", () => {
+	const p = tmpConfig(), target = path.join(path.dirname(p), "target.json");
+	const previous = process.env.AGY_TURN_TIMEOUT_MIN;
+	try {
+		fs.writeFileSync(target, '{}'); fs.symlinkSync(target, p);
+		process.env.AGY_TURN_TIMEOUT_MIN = "37";
+		stubTTY(false, () => {
+			assert.equal(saveConfig({ mode: "plan" }, p).turnTimeoutMin, 20);
+			assert.equal(loadConfig(p).turnTimeoutMin, 37);
+		});
+		assert.equal(fs.lstatSync(p).isSymbolicLink(), true);
+		const stored = JSON.parse(fs.readFileSync(target, "utf8"));
+		assert.equal(stored.mode, "plan");
+		assert.equal(Object.hasOwn(stored, "turnTimeoutMin"), false);
+	} finally {
+		if (previous === undefined) delete process.env.AGY_TURN_TIMEOUT_MIN; else process.env.AGY_TURN_TIMEOUT_MIN = previous;
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+test("unrelated saves preserve absent timeout and explicit zero", () => {
+	const p = tmpConfig();
+	try {
+		saveConfig({ mode: "plan" }, p);
+		assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(p, "utf8")), "turnTimeoutMin"), false);
+		saveConfig({ turnTimeoutMin: 0 }, p);
+		saveConfig({ mode: "accept-edits" }, p);
+		assert.equal(JSON.parse(fs.readFileSync(p, "utf8")).turnTimeoutMin, 0);
+	} finally { fs.rmSync(path.dirname(p), { recursive: true, force: true }); }
+});
+
 test("config: defaults select the full bridge surface", () => {
 	const p = tmpConfig();
 	try {

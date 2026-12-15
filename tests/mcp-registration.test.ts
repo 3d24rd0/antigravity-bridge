@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import {
 	acquireBridgeSuppression,
 	bridgeServerName,
@@ -45,6 +45,79 @@ const ENTRY = { pid: 4242, port: 47881, token: "secret-token", tokenHeader: "x-b
 function reg(home: string, entry: typeof ENTRY) {
 	return registerBridgeServer(entry, cfgFile(home), { markerPath: markerFile(home) });
 }
+
+test("failed marker acquire warns and remains best effort", () => {
+	const home = tmpHome();
+	try {
+		const marker = markerFile(home), target = path.join(home, "missing");
+		fs.symlinkSync(target, marker);
+		const opts = { markerPath: marker, configPath: cfgFile(home), pid: 8181, now: () => 100, isAlive: () => true };
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const release = acquireBridgeSuppression(opts);
+			assert.equal(fs.lstatSync(marker).isSymbolicLink(), true);
+			release();
+			assert.ok(warn.mock.calls.length >= 2);
+		} finally { warn.mockRestore(); }
+	} finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("failed marker release warns and remains best effort", () => {
+	const home = tmpHome();
+	try {
+		const marker = markerFile(home), target = path.join(home, "target");
+		fs.writeFileSync(target, '{"delegators":{}}'); fs.symlinkSync(target, marker);
+		const opts = { markerPath: marker, configPath: cfgFile(home), pid: 8182, now: () => 100, isAlive: () => true };
+		const release = acquireBridgeSuppression(opts);
+		fs.unlinkSync(target);
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try { release(); assert.equal(warn.mock.calls.length, 1); } finally { warn.mockRestore(); }
+		assert.equal(fs.lstatSync(marker).isSymbolicLink(), true);
+	} finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("linked marker updates its target and keeps the link", () => {
+	const home = tmpHome();
+	try {
+		const marker = markerFile(home), target = path.join(home, "target");
+		fs.writeFileSync(target, '{"delegators":{}}'); fs.symlinkSync(target, marker);
+		const release = acquireBridgeSuppression({ markerPath: marker, configPath: cfgFile(home), pid: 8184, now: () => 100, isAlive: () => true });
+		assert.ok(JSON.parse(fs.readFileSync(target, "utf8")).delegators["8184"]);
+		release();
+		assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")).delegators, {});
+		assert.equal(fs.lstatSync(marker).isSymbolicLink(), true);
+	} finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("ordinary marker write failure warns without breaking heal", () => {
+	const home = tmpHome();
+	try {
+		const marker = markerFile(home);
+		fs.writeFileSync(marker, '{"delegators":{"8183":{"since":1}}}');
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const write = vi.spyOn(fs, "writeFileSync").mockImplementation(() => { throw new Error("write failed"); });
+		try {
+			const result = healBridgeSuppression({ markerPath: marker, configPath: cfgFile(home), now: () => 100, isAlive: () => false });
+			assert.deepEqual(result.pruned, ["8183"]);
+			assert.equal(result.reEnabled, false);
+			assert.match(String(warn.mock.calls[0]?.[0]), /write failed/);
+		} finally { write.mockRestore(); warn.mockRestore(); }
+		assert.equal(fs.readFileSync(marker, "utf8"), '{"delegators":{"8183":{"since":1}}}');
+	} finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("registration preserves a symlink and updates its target", () => {
+	const home = tmpHome();
+	try {
+		const file = cfgFile(home), target = path.join(home, "target.json");
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(target, '{"mcpServers":{}}');
+		fs.symlinkSync(target, file);
+		reg(home, ENTRY);
+		assert.equal(fs.lstatSync(file).isSymbolicLink(), true);
+		assert.ok(JSON.parse(fs.readFileSync(target, "utf8")).mcpServers[bridgeServerName(ENTRY.pid)]);
+	} finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
 
 test("registerBridgeServer writes the exact agy entry shape into a fresh file", () => {
 	const home = tmpHome();

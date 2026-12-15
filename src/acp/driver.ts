@@ -73,6 +73,8 @@ export interface AcpDriverOptions {
 	 *  "auto" answers the first allow option synchronously, "deny" consults
 	 *  the human handler or fail-closes. Default deny. */
 	permissionPolicy?: () => "auto" | "deny";
+	/** Live approval gate state, independent of the turn's skip setting. */
+	gateActive?: () => boolean;
 	log?: (msg: string, data?: unknown) => void;
 }
 
@@ -630,7 +632,7 @@ export class AcpDriver implements TurnDriver {
 			// policy override (approvals.mode allow) may widen that; everything
 			// else goes to the human handler or denies.
 			permissions: () =>
-				this.#active?.request.skipPermissions
+				this.#opts.gateActive?.() ? "gate" : this.#active?.request.skipPermissions
 					? "auto"
 					: (this.#opts.permissionPolicy?.() ?? "deny"),
 			onPermissionRequest: this.#opts.onPermissionRequest
