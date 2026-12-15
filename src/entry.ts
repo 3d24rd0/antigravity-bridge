@@ -44,7 +44,6 @@ import {
 import { acpLoginPending, registerAgyCommand } from "./commands.js";
 import { captureUiSink, notifySafely, setStatusSafely, type UiSink } from "./session-ui.js";
 import { AUTH_URL_FILE_HINT, detectAuthEnvironment, tunnelCommand } from "./acp/auth-guide.js";
-import { SessionStore } from "./sessions.js";
 import {
 	APPROVAL_PARK_MS,
 	POLL_TOOL_NAME,
@@ -90,13 +89,19 @@ import { createDailyLogger, type DailyLogger } from "./daily-log.js";
 import { engineSettingsPaths, ensureSendImmediately } from "./engine-settings.js";
 import { registerAskAntigravityTool, toolModelsFromRaw } from "./ask-tool.js";
 import { registerWebTools } from "./web-tools.js";
-import { bridgeMcpConfigDir, startMcpServer, TOKEN_HEADER, type McpServerHandle } from "./mcp-server.js";
+import { bridgeMcpConfigDir, TOKEN_HEADER } from "./mcp-server.js";
 import {
 	registerBridgeServer,
 	healBridgeSuppression,
 	sweepStaleBridgeServers,
-	unregisterBridgeServer,
 } from "./mcp-registration.js";
+import {
+	approvalHookScriptPath,
+	bridgeRealm,
+	liveSessionId,
+	type BridgeEndpoint,
+	type RealmSession,
+} from "./runtime.js";
 import {
 	ACTIVATE_SKILL_TOOL_NAME,
 	activateSkillSchema,
@@ -119,12 +124,6 @@ import { distinctLabels } from "./permission-labels.js";
 // that no longer exists. Wire once at load; the hook is a no-op until set.
 setAuthInvalidatedHook(() => clearAcpAuthVerified());
 
-// Last UI seen (session_start / /agy commands). The ACP login URL arrives
-// via the driver log sink, which has no command context; the stash lets that
-// sink toast instead of only logging to stderr. Module scope: both the
-// default export (session_start, log sink) and registerAgyCommand assign it.
-let activeUi: ExtensionUIContext | null = null;
-
 function resolveAgyBinary(): string {
 	return process.env.AGY_BIN || "agy";
 }
@@ -140,6 +139,10 @@ export function notifyConfigWarnings(ui: UiSink): void {
 }
 
 export default async function (pi: ExtensionAPI): Promise<void> {
+	// Per-factory UI reference so child session_shutdown never clears the
+	// parent's UI context. Both session_start/log sinks and registerAgyCommand
+	// update this closure-scoped reference.
+	let activeUi: ExtensionUIContext | null = null;
 	// Claim the AskAntigravity tool for this process. pi-ask-antigravity (if also
 	// installed) checks this in-process flag OR the bridge's package.json on disk
 	// and defers. See that extension's isBridgeInstalled().
@@ -219,7 +222,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		"info",
 	);
 
-	const store = new SessionStore();
+	const realm = bridgeRealm();
+	const store = realm.store;
 	// Antigravity buffers user input until the turn ends unless its own settings
 	// say otherwise, and Pi sends interactive input mid-turn. Additive and atomic:
 	// an explicit user value, or a file we cannot parse, is left alone.
@@ -229,13 +233,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	}
 	// MCP bridge handle, declared early: the ACP engine reads the bridge port
 	// at session/new / session/load time.
-	let mcpHandle: McpServerHandle | null = null;
+	let mcpHandle: BridgeEndpoint | null = null;
+	let currentSessionManager: unknown;
+	let lastConversationId: string | undefined;
+	let realmSession: RealmSession | null = null;
 	// Session-only visibility overrides; never change either application's MCP config.
 	const hiddenBridgeTools = new Set<string>();
 	const getBridgeTools = () => bridgedPiTools(pi.getAllTools(), pi.getActiveTools(), loadConfig().bridgeTools, hiddenBridgeTools);
-	// Approval-gate hook script (per-pid, token embedded). Written at session
-	// start when the gate is active; removed at session_shutdown.
-	let gateScriptPath: string | null = null;
 	// ACP self-heal runs once per process (session_start re-fires on /reload;
 	// a ready setup is two file stats, so re-running is harmless anyway).
 	let acpSelfHealRan = false;
@@ -523,7 +527,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		// Stamp live escalations with the ended turn's conversation: the park
 		// pass returns before the provider's store.set, so a first-turn park
 		// has no other record of where its result must be re-delivered.
-		if (outcome.conversationId) roundTrips.stampConversation(outcome.conversationId);
+		if (outcome.conversationId) {
+			lastConversationId = outcome.conversationId;
+			roundTrips.stampConversation(outcome.conversationId);
+		}
 	};
 	streamDriver.onTurnEnd = onTurnEnd;
 	acpDriver.onTurnEnd = onTurnEnd;
@@ -574,6 +581,26 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		log: fileLog.log.bind(fileLog),
 	});
 
+	const joinRealm = () =>
+		realm.join({
+			sessionId: () => liveSessionId(currentSessionManager),
+			streamSimple,
+			hasActiveTurn: () => streamDriver.activeHandle !== null || acpDriver.activeHandle !== null,
+			conversationId: () =>
+				(streamDriver.activeHandle
+					? streamDriver.snapshot().conversationId
+					: acpDriver.activeHandle
+						? acpDriver.snapshot().conversationId
+						: engine === "acp"
+							? acpDriver.snapshot().conversationId
+							: streamDriver.snapshot().conversationId)
+				?? lastConversationId,
+			onEmergencyCleanup: () => {
+				void streamDriver.close("recycle", "process exit", true);
+				void acpDriver.close("recycle", "process exit", true);
+			},
+		});
+
 	pi.registerProvider("antigravity", {
 		name: "Antigravity (agy)",
 		baseUrl: "agy-bridge://antigravity",
@@ -596,7 +623,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (!raw) return models.map(toRegistrationModel);
 			return expandAgyModels(entriesFromRaw(raw)).map(toRegistrationModel);
 		},
-		streamSimple,
+		// pi-ai's provider registry is process-global and every session's factory
+		// call registers again: register the realm's stable dispatcher so each
+		// call routes to its own session's streamSimple.
+		streamSimple: realm.streamSimple,
 	});
 
 	registerAgyCommand(pi, {
@@ -732,6 +762,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// normal toolUse loop (native cards, permissions, hooks) - no patch, no
 	// privileged API. Started on session_start, torn down on session_shutdown.
 	pi.on("session_start", async (event, ctx) => {
+		currentSessionManager = ctx.sessionManager;
+		realmSession ??= joinRealm();
 		// Capture the UI before the first await. pi invalidates this ctx on
 		// reload or session replacement, and every later read of it throws
 		// ("This extension ctx is stale..."), which a fire-and-forget promise
@@ -963,13 +995,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				isError: !skill,
 			});
 		};
-		const r = await startMcpServer(
+		const r = await realmSession.attachBridge(
 			{
 				listTools,
 				onToolCall: bridgeOnToolCall,
 				onApproval: (ticket, payload) => roundTrips.onApproval(ticket, payload),
 			},
-			{ log: mcpLog },
+			mcpLog,
 		);
 		if (r.ok && r.handle) {
 			mcpHandle = r.handle;
@@ -977,20 +1009,23 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			// suppressed are healed here - but only when no live delegation is in
 			// flight anywhere (marker-aware heal). A blind re-enable used to
 			// un-hide the bridge during another session's active delegation.
-			// Global-config hygiene runs on BOTH engines: a crashed stream-json
-			// session must not leave dead-pid entries or stuck suppression flags
-			// for the next one.
-			sweepStaleBridgeServers();
-			healBridgeSuppression();
-			// ACP supplies the bridge per-session (session/new | session/load);
-			// stream-json CLI reads the global MCP config. Since models can run on CLI
-			// even when default engine is ACP, we always register the bridge server.
-			registerBridgeServer({
-				pid: process.pid,
-				port: r.handle.port,
-				token: r.handle.token,
-				tokenHeader: TOKEN_HEADER,
-			});
+			// Global-config hygiene runs on BOTH engines once per realm listener:
+			// a crashed stream-json session must not leave dead-pid entries or
+			// stuck suppression flags for the next one.
+			if (r.first) {
+				sweepStaleBridgeServers();
+				healBridgeSuppression();
+				// ACP supplies the bridge per-session (session/new | session/load)
+				// using each session's own route token; stream-json CLI reads the
+				// global MCP config with realmToken. Since models can run on CLI
+				// even when default engine is ACP, we register the realm listener once.
+				registerBridgeServer({
+					pid: process.pid,
+					port: r.handle.port,
+					token: r.handle.realmToken,
+					tokenHeader: TOKEN_HEADER,
+				});
+			}
 			// --- Approval gate ------------------------------
 			// agy native tool calls pass through a pi-side approval: a PreToolUse
 			// hook parks in the bridge, the provider emits a shadow toolUse, and
@@ -1019,34 +1054,36 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				// Staging now lives in the session-private add-dir; sweep groups left
 				// behind by dead sessions from the old scheme. Live sessions' and
 				// foreign groups are never touched.
-				const sweptLegacy = sweepWorkspaceGateGroups(process.cwd());
-				if (sweptLegacy > 0) fileLog.log("approval-workspace-swept", { swept: sweptLegacy }, "info");
+				if (r.first) {
+					const sweptLegacy = sweepWorkspaceGateGroups(process.cwd());
+					if (sweptLegacy > 0) fileLog.log("approval-workspace-swept", { swept: sweptLegacy }, "info");
+				}
 				if (mode === "off") {
-					// Gate off: drop this session's private hooks file. Other sessions
-					// own their own per-pid files; nothing shared to preserve.
+					// Gate off: drop this realm's private hooks file.
 					const unstaged = removeGateHooks();
 					if (unstaged.wrote) fileLog.log("approval-unstaged", unstaged, "info");
 				} else {
-					// Script: per-pid file; 0600 because the bridge token is
-					// embedded (peer review 2026-09-07).
-					const scriptPath = path.join(logsDir(), `approval-hook-${process.pid}.js`);
+					// Script: per-realm file; 0600 because the realm token is
+					// embedded (peer review 2026-09-07). Re-stage idempotently so
+					// a partial failure on an earlier session never leaves the
+					// gate un-staged while active.
+					const scriptPath = approvalHookScriptPath();
 					fs.mkdirSync(path.dirname(scriptPath), { recursive: true, mode: 0o700 });
 					fs.writeFileSync(
 						scriptPath,
 						hookScriptSource({
 							port: r.handle.port,
-							token: r.handle.token,
+							token: r.handle.realmToken,
 							deadlineMs: APPROVAL_PARK_MS,
 						}),
 						{ mode: 0o600 },
 					);
-					gateScriptPath = scriptPath;
-					// Private per-pid staging (issue #5 isolation): the gate group goes
-					// into the bridge add-dir that ONLY this session's agy receives.
+					// Private per-realm staging (issue #5 isolation): the gate group goes
+					// into the bridge add-dir that ONLY this process's agy receives.
 					// Standalone sessions in the workspace never load it.
 					const staged = stageGateHooks(bridgeMcpConfigDir(), {
 						port: r.handle.port,
-						token: r.handle.token,
+						token: r.handle.realmToken,
 						scriptPath,
 						parkBudgetMs: APPROVAL_PARK_MS,
 					});
@@ -1107,58 +1144,43 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		}
 	});
 	pi.on("session_shutdown", async () => {
-		try {
 		// The UI is going away; a later auth-url must fall back to stderr
 		// instead of toasting into a dead UI (where it would be lost).
 		activeUi = null;
 		const h = mcpHandle;
 		mcpHandle = null;
-		await h?.close();
-		roundTrips.failAll(FAIL_REASON_SHUTDOWN);
-		// "recycle", NOT "shutdown": pi fires session_shutdown on /new, /resume
-		// and /fork (docs/extensions.md session lifecycle), not only on process
-		// exit. The drivers are process-lifetime singletons; closing them with
-		// "shutdown" latched them permanently and every later turn failed with
-		// "ACP driver is shut down." (regression 2026-09-07). Recycle kills the
-		// connection now; the next turn respawns it. event.reason is
-		// deliberately ignored: recycle is correct even on real process exit
-		// ("quit") - the connection kill is identical and nothing runs after.
-		await streamDriver.close("recycle", "session shutdown");
-		await acpDriver.close("recycle", "session shutdown");
-		unregisterBridgeServer(process.pid);
-		hiddenBridgeTools.clear();
-		// Approval gate: unstage hooks and remove the per-pid script. Pending
-		// approvals already failed closed via handle close (bridge shutdown deny).
-		const unstaged = removeGateHooks();
-		if (unstaged.wrote) fileLog.log("approval-unstaged", unstaged, "info");
-		if (gateScriptPath) {
-			try {
-				fs.rmSync(gateScriptPath, { force: true });
-			} catch {
-				/* best effort */
-			}
-			gateScriptPath = null;
-		}
+		try {
+			await h?.close();
+			roundTrips.failAll(FAIL_REASON_SHUTDOWN);
+			// "recycle", NOT "shutdown": pi fires session_shutdown on /new, /resume
+			// and /fork (docs/extensions.md session lifecycle), not only on process
+			// exit. The drivers are process-lifetime singletons; closing them with
+			// "shutdown" latched them permanently and every later turn failed with
+			// "ACP driver is shut down." (regression 2026-09-07). Recycle kills the
+			// connection now; the next turn respawns it. event.reason is
+			// deliberately ignored: recycle is correct even on real process exit
+			// ("quit") - the connection kill is identical and nothing runs after.
+			await streamDriver.close("recycle", "session shutdown");
+			await acpDriver.close("recycle", "session shutdown");
+			hiddenBridgeTools.clear();
 		} finally {
-			await store.flush();
+			// Leaving the realm revokes this session's route; only the last session
+			// to leave tears down the shared listener and per-realm artifacts.
+			try {
+				await realmSession?.leave();
+			} finally {
+				realmSession = null;
+				await store.flush();
+			}
 		}
 	});
 
 	// Process-level termination handling: ensure child process groups (e.g. agy_acp_server
 	// or agy stream-json) and temporary gate files are synchronously cleaned up when
 	// pi is terminated via Ctrl+C (SIGINT), SIGTERM, or normal process exit.
-	const emergencyCleanup = () => {
-		void streamDriver.close("recycle", "process exit", true);
-		void acpDriver.close("recycle", "process exit", true);
-		unregisterBridgeServer(process.pid);
-		if (gateScriptPath) {
-			try {
-				fs.rmSync(gateScriptPath, { force: true });
-			} catch {
-				/* best effort */
-			}
-		}
-	};
+	// Coordinated through the realm so multiple sessions in one process never
+	// overwrite each other's driver teardown.
+	const emergencyCleanup = () => realm.emergencyCleanup();
 
 	// Host-aware: pi keeps ownership of its own signals (S6). The exit handler is
 	// always installed; each signal only when nothing else listens for it.

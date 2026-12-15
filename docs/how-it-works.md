@@ -287,6 +287,25 @@ an error warning on stderr but does not interrupt acquire, release, or healing.
 An unresolved marker symlink is left intact. A failed marker can weaken
 cross-process coordination; the MCP config's disabled flags remain the gate.
 
+## Multi-session isolation (realm runtime)
+
+When multiple Pi sessions share one Node process (in-process subagents or brief
+`/reload` overlaps), a single realm runtime (`src/runtime.ts`, stored on
+`globalThis` with a reload-safe brand check) coordinates the shared resources:
+
+- One `SessionStore` writer per process for `sessions.json`.
+- One stable `streamSimple` dispatcher registered on the global `antigravity`
+  provider that routes turns by `options.sessionId` (preferring the newest
+  member on reload overlap) and fails closed on zero or ambiguous sessions.
+- One localhost MCP listener with per-session route tokens (`addRoute`) for ACP
+  sessions, plus a shared `realmToken` used by per-PID files (`mcp_config.json`,
+  `agy-mcp-<pid>/`, and `approval-hook-<pid>.js`) that routes only to an
+  unambiguous active turn (or matching `conversationId` for approvals) and fails
+  closed otherwise.
+- Refcounted teardown: child `session_shutdown` revokes only that session's
+  route, recycles its own drivers, and keeps its UI reference isolated; shared
+  artifacts are removed only when the last session leaves the realm.
+
 ## Runtime data
 
 The bridge's own state, under pi's agent dir (`<agentDir>` below — pi's
