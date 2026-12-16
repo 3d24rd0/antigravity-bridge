@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { configWarningsMessage, loadConfig, saveConfig } from "../src/config.js";
+import { configWarningsMessage, loadConfig, migrateStaleDigestDefault, saveConfig } from "../src/config.js";
 
 function tmpConfig(): string {
 	return path.join(fs.mkdtempSync(path.join(os.tmpdir(), "agy-cfg-")), "config.json");
@@ -481,6 +481,61 @@ test("config: AGY_DEFAULT_THINKING accepts xhigh, unknown and agy-less tiers fal
 	} finally {
 		if (prev === undefined) delete process.env.AGY_DEFAULT_THINKING;
 		else process.env.AGY_DEFAULT_THINKING = prev;
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+test("migrateStaleDigestDefault: flips pre-flip digest:false once and preserves later deliberate off", () => {
+	const p = tmpConfig();
+	try {
+		withoutAgyEnvs(() => {
+			// Legacy file with stale digest:false and no migration marker
+			fs.writeFileSync(p, JSON.stringify({ engine: "acp", digest: false }));
+			const first = migrateStaleDigestDefault(p);
+			assert.equal(first.migrated, true);
+			assert.equal(loadConfig(p).digest, true);
+			const rawAfterFirst = JSON.parse(fs.readFileSync(p, "utf8")) as Record<string, unknown>;
+			assert.equal(rawAfterFirst.digest, true);
+			assert.equal(rawAfterFirst.digestMigrated, true);
+
+			// Second run is a no-op
+			assert.equal(migrateStaleDigestDefault(p).migrated, false);
+
+			// Deliberate post-migration opt-out survives future restarts and unrelated saves
+			saveConfig({ digest: false }, p);
+			saveConfig({ mode: "plan" }, p);
+			assert.equal(loadConfig(p).digest, false);
+			assert.equal(migrateStaleDigestDefault(p).migrated, false);
+			assert.equal(loadConfig(p).digest, false);
+		});
+	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+test("migrateStaleDigestDefault: skips when AGY_DIGEST is set, file is missing, or digest !== false", () => {
+	const p = tmpConfig();
+	const prev = process.env.AGY_DIGEST;
+	try {
+		// Missing file -> no-op, does not create file
+		delete process.env.AGY_DIGEST;
+		assert.equal(migrateStaleDigestDefault(p).migrated, false);
+		assert.equal(fs.existsSync(p), false);
+
+		// digest: true -> no-op
+		fs.writeFileSync(p, JSON.stringify({ engine: "acp", digest: true }));
+		assert.equal(migrateStaleDigestDefault(p).migrated, false);
+
+		// AGY_DIGEST env set -> skips without writing marker
+		fs.writeFileSync(p, JSON.stringify({ engine: "acp", digest: false }));
+		process.env.AGY_DIGEST = "0";
+		assert.equal(migrateStaleDigestDefault(p).migrated, false);
+		const raw = JSON.parse(fs.readFileSync(p, "utf8")) as Record<string, unknown>;
+		assert.equal(raw.digest, false);
+		assert.equal(raw.digestMigrated, undefined);
+	} finally {
+		if (prev === undefined) delete process.env.AGY_DIGEST;
+		else process.env.AGY_DIGEST = prev;
 		fs.rmSync(path.dirname(p), { recursive: true, force: true });
 	}
 });
