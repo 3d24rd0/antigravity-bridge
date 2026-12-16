@@ -99,6 +99,13 @@ export interface AcpConfig {
 	 *  usage surfaces show nonzero numbers. Estimates are labeled as such in
 	 *  /agy doctor and auto-disable when the server sends real usage. */
 	usageEstimate: UsageEstimate;
+	/** Max characters for ACP context-continuity digests (embeddedContext
+	 *  resource block). Default 24000; valid range 4000..120000 (120k verified
+	 *  by live probe). Raise when sessions keep a large post-compaction tail
+	 *  (e.g. keepRecentTokens >= 40k) so recent turns are not starved after
+	 *  compaction rotation. Env AGY_ACP_DIGEST_MAX_CHARS wins over the file.
+	 *  Stream-json ignores this and keeps its 8k / 25KB cap. */
+	digestMaxChars: number;
 }
 
 export interface AgyConfig {
@@ -176,6 +183,11 @@ export interface AgyConfig {
 	 *  (plus the one-time system prompt), and pi-side context never crosses over.
 	 *  Env AGY_DIGEST wins over the file. */
 	digest: boolean;
+	/** Migration marker (issue #25): set once when a stale persisted
+	 *  digest:false from the pre-default-flip era is upgraded to the ON
+	 *  default. Presence keeps later deliberate `/agy digest off` choices
+	 *  from being re-migrated. */
+	digestMigrated?: boolean;
 	/** Prepend pi's composed system prompt (pi tool guidance + the global
 	 *  agent-dir AGENTS.md and ancestor AGENTS.md/CLAUDE.md) to the FIRST
 	 *  prompt of each fresh agy conversation.
@@ -218,6 +230,38 @@ export interface AgyConfig {
 	parseWarnings?: readonly string[];
 }
 
+/** Patch shape accepted by saveConfig: allows updating individual keys inside
+ *  nested `acp` or `approvals` objects without resupplying every sibling key. */
+export type ConfigPatch = Omit<Partial<AgyConfig>, "acp" | "approvals"> & {
+	acp?: Partial<AcpConfig>;
+	approvals?: Partial<GateConfig>;
+};
+
+// issue #41: 120k is the probe-verified extremity-recall ceiling; below 4k the
+// digest clamps to summary-head-only.
+export const DEFAULT_ACP_DIGEST_MAX_CHARS = 24_000;
+export const MIN_ACP_DIGEST_MAX_CHARS = 4_000;
+export const MAX_ACP_DIGEST_MAX_CHARS = 120_000;
+
+export function parseAcpDigestMaxChars(
+	raw: unknown,
+	fallback: number,
+	label?: string,
+	warnings?: string[],
+): number {
+	if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) return fallback;
+	const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : Number.NaN;
+	if (Number.isSafeInteger(n) && n >= MIN_ACP_DIGEST_MAX_CHARS && n <= MAX_ACP_DIGEST_MAX_CHARS) {
+		return n;
+	}
+	if (label && warnings) {
+		warnings.push(
+			`${label}: ${JSON.stringify(raw)} is not an integer in ${MIN_ACP_DIGEST_MAX_CHARS}..${MAX_ACP_DIGEST_MAX_CHARS}; using default ${fallback}`,
+		);
+	}
+	return fallback;
+}
+
 const DEFAULTS: AgyConfig = {
 	engine: DEFAULT_ENGINE,
 	mode: "accept-edits",
@@ -233,7 +277,7 @@ const DEFAULTS: AgyConfig = {
 	turnTimeoutMin: 0, // placeholder: the real default is resolved per loadConfig call (defaultTurnTimeoutMin)
 	inactivityTimeoutMin: 5,
 	approvals: { gateMode: "auto", mode: "ask" },
-	acp: { bin: "", usageEstimate: "estimate" },
+	acp: { bin: "", usageEstimate: "estimate", digestMaxChars: DEFAULT_ACP_DIGEST_MAX_CHARS },
 };
 
 /** Hard ceiling for a free-typed turn cap: one day, in minutes. */
@@ -350,6 +394,22 @@ function readConfigFile(configPath: string): Partial<AgyConfig> {
 		/* missing or corrupt  -  fall back to empty */
 	}
 	return {};
+}
+
+/** One-time handoff for upgraders from the digest-off default era (issue
+ *  #25): pre-flip saves baked digest:false into config.json as a bare
+ *  default, and silently keeping it makes mid-session handoffs lose
+ *  history. Runs at session_start (loadConfig stays side-effect free);
+ *  AGY_DIGEST env wins; the marker key keeps a deliberate post-migration
+ *  `/agy digest off` from being flipped back. Returns whether a stale
+ *  false was rewritten (caller notifies once). */
+export function migrateStaleDigestDefault(configFile: string = defaultConfigPath()): { migrated: boolean } {
+	const file = readConfigFile(configFile);
+	if (process.env.AGY_DIGEST !== undefined) return { migrated: false };
+	if (file.digestMigrated) return { migrated: false };
+	if (file.digest !== false) return { migrated: false };
+	saveConfig({ digest: true, digestMigrated: true }, configFile);
+	return { migrated: true };
 }
 
 /** Load config merged over defaults. Env vars override the file when set.
@@ -545,11 +605,17 @@ export function loadConfig(configPath: string = defaultConfigPath()): AgyConfig 
 	).toLowerCase();
 	const usageEstimate: UsageEstimate =
 		usageRaw === "direct" || usageRaw === "off" ? usageRaw : "estimate";
+	const envDigestMax = process.env.AGY_ACP_DIGEST_MAX_CHARS;
+	const digestMaxChars =
+		envDigestMax !== undefined
+			? parseAcpDigestMaxChars(envDigestMax, DEFAULTS.acp.digestMaxChars, "AGY_ACP_DIGEST_MAX_CHARS", parseWarnings)
+			: parseAcpDigestMaxChars(fileAcp.digestMaxChars, DEFAULTS.acp.digestMaxChars, "acp.digestMaxChars", parseWarnings);
 	const acp: AcpConfig = {
 		bin:
 			process.env.AGY_ACP_BIN ??
 			(typeof fileAcp.bin === "string" ? fileAcp.bin : DEFAULTS.acp.bin),
 		usageEstimate,
+		digestMaxChars,
 	};
 
 	// Custom agent for stream-json turns (--agent). Env wins over the file
@@ -579,6 +645,7 @@ export function loadConfig(configPath: string = defaultConfigPath()): AgyConfig 
 		agent,
 		approvals: { gateMode, mode: gateAskMode },
 		patchCleanupNotified: file.patchCleanupNotified === true,
+		...(file.digestMigrated === true ? { digestMigrated: true } : {}),
 		...(parseWarnings.length ? { parseWarnings: Object.freeze(parseWarnings) } : {}),
 	};
 }
@@ -597,13 +664,16 @@ function narrowEngine(raw: string): Engine {
  *  disk on any unrelated save, outliving the env var). Nested objects are
  *  re-normalized to their known keys: a raw passthrough would resurrect
  *  legacy keys (acp.permissions) that loadConfig normalization drops. */
-export function saveConfig(patch: Partial<AgyConfig>, configPath: string = defaultConfigPath()): AgyConfig {
+export function saveConfig(patch: ConfigPatch, configPath: string = defaultConfigPath()): AgyConfig {
 	const file = readConfigFile(configPath);
 	// Null-safe on nested objects: a hand-edited or legacy file can carry
 	// "acp": null; loadConfig tolerates it, so must saveConfig. Key presence
 	// triggers normalization (a null becomes the default shape, never null).
 	const fileAcp: Partial<AcpConfig> = file.acp && typeof file.acp === "object" ? file.acp : {};
 	const fileApprovals: Partial<GateConfig> = file.approvals && typeof file.approvals === "object" ? file.approvals : {};
+	const patchAcp: Partial<AcpConfig> | undefined = patch.acp && typeof patch.acp === "object" ? patch.acp : undefined;
+	const patchApprovals: Partial<GateConfig> | undefined =
+		patch.approvals && typeof patch.approvals === "object" ? patch.approvals : undefined;
 	// Engine persistence follows loadConfig's continuity rule minus env (env
 	// must never be baked into the file). A legacy file without an engine key
 	// persists "stream-json": the bare DEFAULTS spread below would otherwise
@@ -614,13 +684,32 @@ export function saveConfig(patch: Partial<AgyConfig>, configPath: string = defau
 	const next: AgyConfig = {
 		...DEFAULTS,
 		...file,
-		...(file.acp !== undefined
-			? { acp: { bin: fileAcp.bin ?? DEFAULTS.acp.bin, usageEstimate: fileAcp.usageEstimate ?? DEFAULTS.acp.usageEstimate } }
-			: {}),
-		...(file.approvals !== undefined
-			? { approvals: { gateMode: fileApprovals.gateMode ?? DEFAULTS.approvals.gateMode, mode: fileApprovals.mode ?? DEFAULTS.approvals.mode } }
-			: {}),
 		...patch,
+		...(file.acp !== undefined || patchAcp !== undefined
+			? {
+					acp: {
+						bin:
+							typeof patchAcp?.bin === "string"
+								? patchAcp.bin
+								: typeof fileAcp.bin === "string"
+									? fileAcp.bin
+									: DEFAULTS.acp.bin,
+						usageEstimate: patchAcp?.usageEstimate ?? fileAcp.usageEstimate ?? DEFAULTS.acp.usageEstimate,
+						digestMaxChars: parseAcpDigestMaxChars(
+							patchAcp?.digestMaxChars ?? fileAcp.digestMaxChars,
+							DEFAULTS.acp.digestMaxChars,
+						),
+					},
+				}
+			: { acp: { ...DEFAULTS.acp } }),
+		...(file.approvals !== undefined || patchApprovals !== undefined
+			? {
+					approvals: {
+						gateMode: patchApprovals?.gateMode ?? fileApprovals.gateMode ?? DEFAULTS.approvals.gateMode,
+						mode: patchApprovals?.mode ?? fileApprovals.mode ?? DEFAULTS.approvals.mode,
+					},
+				}
+			: { approvals: { ...DEFAULTS.approvals } }),
 		engine: narrowEngine(String(persistedEngine).toLowerCase()),
 	};
 	// parseWarnings is loadConfig's in-memory field: never persisted (a hand

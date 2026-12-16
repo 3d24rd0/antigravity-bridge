@@ -1,4 +1,6 @@
 import type { Message, TranscriptContext } from "@earendil-works/pi-ai";
+import { DEFAULT_ACP_DIGEST_MAX_CHARS } from "./config.js";
+import { redactText } from "./redact.js";
 
 /** Extract the latest user message as a flat prompt string. agy maintains its
  *  own conversation history via --conversation, so we collapse pi's structured
@@ -204,6 +206,42 @@ function stripCompactionWrapping(t: string): string {
 	return t.trim();
 }
 
+/** Per-part body caps so one oversized entry cannot starve the delta budget
+ *  (issue #25: a single >8KB tool result used to erase every earlier turn).
+ *  Head+tail keeps the result's opening and its final summary/error lines. */
+const TOOL_RESULT_HEAD = 800;
+const TOOL_RESULT_TAIL = 300;
+
+function capToolResultBody(t: string): string {
+	if (!t) return "(no text output)";
+	const overflow = t.length - TOOL_RESULT_HEAD - TOOL_RESULT_TAIL;
+	if (overflow <= 0) return t;
+	return `${t.slice(0, TOOL_RESULT_HEAD)}\n[${overflow} chars elided]\n${t.slice(-TOOL_RESULT_TAIL)}`;
+}
+
+const TOOL_CALL_ARGS_CAP = 200;
+
+function renderToolCalls(content: unknown): string {
+	if (!Array.isArray(content)) return "";
+	const lines: string[] = [];
+	for (const b of content) {
+		if (typeof b !== "object" || b === null || (b as { type?: string }).type !== "toolCall") continue;
+		const { name, arguments: args } = b as { name?: string; arguments?: unknown };
+		let rawArgs: string;
+		try {
+			rawArgs = JSON.stringify(args ?? {});
+		} catch {
+			rawArgs = "(unserializable args)";
+		}
+		// Redact BEFORE capping so a secret straddling the 200-char boundary
+		// cannot lose its pattern length and leak a prefix into the digest.
+		let argsText = redactText(rawArgs);
+		if (argsText.length > TOOL_CALL_ARGS_CAP) argsText = `${argsText.slice(0, TOOL_CALL_ARGS_CAP)}…`;
+		lines.push(`[tool call: ${name ?? "?"}(${argsText})]`);
+	}
+	return lines.join("\n");
+}
+
 export interface DigestOptions {
 	/** Provider id whose assistant turns are already in agy's own DB and so
 	 *  must be skipped to avoid double-counting. Default "antigravity". */
@@ -235,8 +273,13 @@ export interface DigestOptions {
 	end?: number;
 }
 
-/** Soft cap on the digest body when no tighter budget applies. */
+/** Soft cap on the digest body when no tighter budget applies (stream-json). */
 export const DIGEST_MAX_CHARS = 8000;
+
+/** Default cap on the ACP digest body (embeddedContext resource block).
+ *  Raised from 8k to 24k after live probing showed 120k blocks ship and
+ *  persist server-side cleanly; configurable via acp.digestMaxChars (#41). */
+export const ACP_DIGEST_MAX_CHARS = DEFAULT_ACP_DIGEST_MAX_CHARS;
 
 /** stream-json single-prompt silent-drop cap (issue #2, probed 2026-09-30):
  *  the CLI drops any prompt past ~25KB with SUCCESS and an empty response,
@@ -253,13 +296,18 @@ export const STREAM_JSON_PROMPT_MARGIN = 4_096;
 export const DIGEST_TRUNCATION_FLOOR_CHARS = 13;
 
 /** Per-engine digest cap. ACP ships the digest as an embeddedContext
- *  resource block: no prompt cap applies, so the default cap stands. On
- *  stream-json the digest rides inline in the prompt, so it must fit under
- *  the silent-drop budget alongside the user's own prompt bytes. Returns
- *  null when the budget is already exhausted (ship nothing rather than a
- *  digest that would push the turn over the drop cap). */
-export function digestMaxCharsForEngine(engine: string, promptBytes: number): number | null {
-	if (engine === "acp") return DIGEST_MAX_CHARS;
+ *  resource block: no prompt cap applies, so acpMaxChars (default 24k,
+ *  configurable via acp.digestMaxChars) stands. On stream-json the digest
+ *  rides inline in the prompt, so it must fit under the silent-drop budget
+ *  alongside the user's own prompt bytes. Returns null when the budget is
+ *  already exhausted (ship nothing rather than a digest that would push the
+ *  turn over the drop cap). */
+export function digestMaxCharsForEngine(
+	engine: string,
+	promptBytes: number,
+	acpMaxChars: number = ACP_DIGEST_MAX_CHARS,
+): number | null {
+	if (engine === "acp") return acpMaxChars;
 	const budget = STREAM_JSON_PROMPT_CAP - promptBytes - STREAM_JSON_PROMPT_MARGIN;
 	return budget > 0 ? Math.min(DIGEST_MAX_CHARS, budget) : null;
 }
@@ -297,6 +345,21 @@ export function compactionFingerprint(m: Message): string {
 	return `${text.length}:${(hash >>> 0).toString(16)}`;
 }
 
+/** Structured result of building a context digest, exposing the delta window
+ *  span and oldest delivered message index for telemetry and diagnostics. */
+export interface DigestResult {
+	/** Digest body, "" when nothing rendered. */
+	text: string;
+	/** First index of the delta window (after clamp adjustments). */
+	windowStart: number;
+	/** Exclusive window end (run extraction boundary). */
+	windowEnd: number;
+	/** Oldest message index whose content is actually in the digest.
+	 *  == windowStart when the whole window rendered; == windowEnd when
+	 *  nothing fit; in between when the budget cut old turns. */
+	deliveredFrom: number;
+}
+
 /** Build a delta digest of pi-side context agy was not spawned for: the most
  *  recent undelivered compaction summary plus turns since the watermark that
  *  were not produced by this provider (in bound mode). Pure: no I/O.
@@ -313,19 +376,25 @@ export function compactionFingerprint(m: Message): string {
  *  compaction, and the summary itself ships exactly once (tracked by
  *  seenSummaryId, content-keyed) to keep steady-state prompts byte-stable.
  *
- *  Fidelity note: other-provider assistant turns contribute only their text
- *  blocks; tool-call and thinking blocks are dropped. The intent (which tool)
- *  is lost, but their results still surface separately as toolResult messages. */
-export function buildContextDigest(
+ *  Fidelity note: assistant turns render their text blocks plus tool-call
+ *  summaries (`[tool call: name(args)]`, args redacted and capped); thinking
+ *  blocks are dropped. Tool results are capped per part (head+tail with
+ *  elision marker) so one large output cannot starve earlier turns. */
+export function buildContextDigestResult(
 	messages: Message[],
 	watermark: number,
 	opts: DigestOptions = {},
-): string {
+): DigestResult {
 	const own = opts.ownProvider ?? "antigravity";
 	const maxChars = opts.maxChars ?? DIGEST_MAX_CHARS;
-	if (messages.length === 0) return "";
+	if (messages.length === 0) {
+		return { text: "", windowStart: 0, windowEnd: 0, deliveredFrom: 0 };
+	}
 
 	const deltaParts: string[] = [];
+	// Message index each delta part was rendered from: the budget cut has to
+	// report which messages actually shipped, not just how many parts.
+	const partIdx: number[] = [];
 
 	// 1. Compaction summary (never in agy's DB, so always high-value), but
 	//    only when THIS summary has not shipped in a previous digest.
@@ -361,19 +430,22 @@ export function buildContextDigest(
 		const m = messages[i];
 		if (m.role === "assistant") {
 			if (opts.bound !== false && m.provider === own) continue; // our own turn: already in agy's DB
-			const t = blocksToText(m.content).trim();
+			const t = [blocksToText(m.content).trim(), renderToolCalls(m.content)].filter(Boolean).join("\n");
 			if (!t) continue;
 			deltaParts.push(`[assistant turn from ${m.provider}]\n${t}`);
+			partIdx.push(i);
 		} else if (m.role === "user") {
 			const t = blocksToText(m.content);
 			if (t.includes(COMPACTION_MARKER)) continue; // delivered as the summary part
 			if (!t.trim()) continue;
 			deltaParts.push(`[earlier user message]\n${t}`);
+			partIdx.push(i);
 		} else if (m.role === "toolResult") {
 			const t = blocksToText(m.content).trim();
 			deltaParts.push(
-				`[tool result: ${m.toolName}${m.isError ? " (error)" : ""}]\n${t || "(no text output)"}`,
+				`[tool result: ${m.toolName}${m.isError ? " (error)" : ""}]\n${capToolResultBody(t)}`,
 			);
+			partIdx.push(i);
 		}
 	}
 
@@ -390,15 +462,18 @@ export function buildContextDigest(
 		summaryPart = `${summaryPart.slice(0, room)}\n${MARKER}`;
 	}
 	let delta = deltaParts.join(SEP);
+	let oldestKept = partIdx.length > 0 ? partIdx[0] : end;
 	if (maxChars > 0) {
 		const budget = Math.max(0, maxChars - (summaryPart ? summaryPart.length + SEP.length : 0));
 		if (delta.length > budget) {
 			const kept: string[] = [];
 			let used = 0;
+			oldestKept = end;
 			for (let i = deltaParts.length - 1; i >= 0; i--) {
 				const cost = deltaParts[i].length + (kept.length > 0 ? SEP.length : 0);
 				if (used + cost > budget) break;
 				kept.unshift(deltaParts[i]);
+				oldestKept = partIdx[i];
 				used += cost;
 			}
 			if (kept.length > 0) {
@@ -410,7 +485,16 @@ export function buildContextDigest(
 		}
 	}
 
-	return [summaryPart, delta]
+	const text = [summaryPart, delta]
 		.filter((s): s is string => typeof s === "string" && s.length > 0)
 		.join(SEP);
+	return { text, windowStart: start, windowEnd: end, deliveredFrom: text ? oldestKept : end };
+}
+
+export function buildContextDigest(
+	messages: Message[],
+	watermark: number,
+	opts: DigestOptions = {},
+): string {
+	return buildContextDigestResult(messages, watermark, opts).text;
 }

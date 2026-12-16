@@ -72,7 +72,7 @@ import { setupAuthUrlCapture } from "./acp/browser-capture.js";
 import { clearAcpAuthVerified, ensureAcpReady, inspectAcpSetup, resolveInstalledBinary } from "./acp/setup.js";
 import { checkAcpUpdate } from "./acp/update.js";
 import type { TurnDriver, TurnOutcome } from "./driver-types.js";
-import { configWarningsMessage, loadConfig, logsDir, MAX_TURN_CAP_MIN, parseCapMinutes, saveConfig, type AgyMode, type BridgeTools, type Engine, type ThinkingTier } from "./config.js";
+import { configWarningsMessage, loadConfig, logsDir, MAX_TURN_CAP_MIN, migrateStaleDigestDefault, parseCapMinutes, saveConfig, type AgyMode, type BridgeTools, type Engine, type ThinkingTier } from "./config.js";
 import { agyMissingMessage, isAgyInstalled } from "./engine-picker.js";
 import { checkAgyCliVersion, describeAgyVersionCheck, MIN_AGY_VERSION, agyVersionVerdict } from "./agy-version.js";
 import { isValidAgyAgentName, listAgyAgents } from "./agents.js";
@@ -250,6 +250,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// too-old-agy version gate (both stream-json).
 	let agyMissingWarned = false;
 	let agyVersionWarned = false;
+	// One-time digest-default migration guard (issue #25): runs once per factory.
+	let digestMigrationRan = false;
 	// OAuth URL capture: the server hands the login URL only to the
 	// browser-open call (nothing on stdio), so a BROWSER wrapper records it
 	// and the driver logs it as "auth-url". Local users keep the automatic
@@ -779,6 +781,25 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		// Unparseable config.json booleans: warn once per session start so a hand
 		// editor sees the fallbacks without ever running /agy (issue #23).
 		notifyConfigWarnings(ui);
+		// One-time digest-default migration (issue #25): a config saved before
+		// the default flip carries digest:false as a bare default, silently
+		// keeping mid-session context handoffs off. Best-effort: a failure must
+		// never block session_start.
+		if (!digestMigrationRan) {
+			digestMigrationRan = true;
+			try {
+				const migrated = migrateStaleDigestDefault().migrated;
+				fileLog.log("digest-default-migration", { migrated }, migrated ? "info" : "debug");
+				if (migrated) {
+					ui.notify(
+						"digest was still off from an older default; enabled it (keeps context visible on model switches). Keep it off with /agy digest off.",
+						"info",
+					);
+				}
+			} catch (err) {
+				fileLog.log("digest-default-migration", { error: String(err) }, "warn");
+			}
+		}
 		// Version gate: an agy older than MIN_AGY_VERSION fails turns with raw stream errors.
 		if (!agyVersionWarned && isAgyInstalled(binary)) {
 			void checkAgyCliVersion(binary).then((check) => {

@@ -9,8 +9,10 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import {
+	ACP_DIGEST_MAX_CHARS,
 	boundaryFingerprint,
 	buildContextDigest,
+	buildContextDigestResult,
 	compactionFingerprint,
 	digestMaxCharsForEngine,
 	findLastCompactionIdx,
@@ -238,8 +240,10 @@ test("compactionFingerprint is stable per content and separates summaries", () =
 	assert.notEqual(compactionFingerprint(a), compactionFingerprint(b));
 });
 
-test("digestMaxCharsForEngine: acp uncapped by the prompt, stream-json byte-budgeted", () => {
-	assert.equal(digestMaxCharsForEngine("acp", 90_000), 8000);
+test("digestMaxCharsForEngine: acp uses 24k default and honors custom cap, stream-json byte-budgeted", () => {
+	assert.equal(ACP_DIGEST_MAX_CHARS, 24_000);
+	assert.equal(digestMaxCharsForEngine("acp", 90_000), 24_000);
+	assert.equal(digestMaxCharsForEngine("acp", 90_000, 80_000), 80_000);
 	assert.equal(digestMaxCharsForEngine("stream-json", 0), 8000);
 	assert.equal(digestMaxCharsForEngine("stream-json", 5000), 8000);
 	assert.equal(digestMaxCharsForEngine("stream-json", 20_000), 904);
@@ -265,4 +269,120 @@ test("digest: the window can stop at an explicit end (trailing user run joins th
 	assert.ok(digest.includes("backlog question"), "pre-run backlog stays digest context");
 	assert.ok(!digest.includes("current prompt"), "joined prompt members must not reappear in the digest");
 	assert.ok(!digest.includes("note"), "the whole run is excluded, not just the last message");
+});
+
+test("digest: oversized tool result is capped per part (head+tail) so earlier turns survive (#25)", () => {
+	const huge = `HEAD_MARKER_${"a".repeat(12_000)}_TAIL_MARKER`;
+	const msgs = [
+		user("earlier goal: migrate payments"),
+		asst("claude", "checking schema"),
+		toolResult("read", huge),
+		user("now"),
+	];
+	const digest = buildContextDigest(msgs, 0, { maxChars: 8000 });
+	assert.ok(digest.includes("earlier goal: migrate payments"), "earlier turn must survive one huge tool result");
+	assert.ok(digest.includes("HEAD_MARKER_"), "tool result head survives");
+	assert.ok(digest.includes("_TAIL_MARKER"), "tool result tail survives");
+	assert.match(digest, /\[\d+ chars elided\]/, "elision marker must report omitted chars");
+	assert.ok(digest.length < 4000, "capped tool result stays compact");
+});
+
+test("digest: tool result within 1100-char body cap is kept verbatim", () => {
+	const exact = "x".repeat(1100);
+	const digest = buildContextDigest([toolResult("read", exact), user("now")], 0);
+	assert.ok(digest.includes(exact));
+	assert.doesNotMatch(digest, /chars elided/);
+});
+
+test("digest: assistant toolCall blocks render with args capped and secrets redacted (#25)", () => {
+	const toolOnlyAsst: Message = {
+		role: "assistant",
+		content: [
+			{
+				type: "toolCall",
+				id: "tc1",
+				name: "bash",
+				arguments: { command: "curl -H 'Authorization: Bearer sk-secret1234567890abcdef' https://api.example.com" },
+			},
+		],
+		api: "anthropic-messages" as never,
+		provider: "claude" as never,
+		model: "m",
+		usage: zeroUsage(),
+		stopReason: "toolUse",
+		timestamp: 1,
+	};
+	const longArgsAsst: Message = {
+		role: "assistant",
+		content: [
+			{ type: "text", text: "running edit" },
+			{
+				type: "toolCall",
+				id: "tc2",
+				name: "edit",
+				arguments: { pad: "p".repeat(185), api_key: "sk-boundarysecret9876543210" },
+			},
+		],
+		api: "anthropic-messages" as never,
+		provider: "claude" as never,
+		model: "m",
+		usage: zeroUsage(),
+		stopReason: "toolUse",
+		timestamp: 2,
+	};
+	const digest = buildContextDigest([toolOnlyAsst, longArgsAsst, user("now")], 0);
+	assert.ok(digest.includes("[tool call: bash("), "tool-call-only turn must not be skipped");
+	assert.ok(!digest.includes("sk-secret1234567890abcdef"), "secrets in tool args must be redacted");
+	assert.ok(digest.includes("<redacted>"));
+	assert.ok(digest.includes("running edit"));
+	assert.ok(digest.includes("[tool call: edit("));
+	assert.ok(digest.includes("…)]"), "long tool args must be capped with ellipsis");
+	assert.ok(!digest.includes("sk-boundary"), "secrets near the 200-char cap boundary must be redacted before slicing");
+});
+
+test("buildContextDigestResult reports windowStart, windowEnd, and deliveredFrom accurately", () => {
+	const empty = buildContextDigestResult([], 0);
+	assert.deepEqual(empty, { text: "", windowStart: 0, windowEnd: 0, deliveredFrom: 0 });
+
+	const msgs = [
+		user("t0 " + "a".repeat(200), 1),
+		user("t1 " + "b".repeat(200), 2),
+		user("t2 " + "c".repeat(200), 3),
+		user("now", 4),
+	];
+	const full = buildContextDigestResult(msgs, 0, { maxChars: 8000 });
+	assert.equal(full.windowStart, 0);
+	assert.equal(full.windowEnd, 3);
+	assert.equal(full.deliveredFrom, 0);
+
+	// Tight budget drops t0, keeps t1+t2
+	const partial = buildContextDigestResult(msgs, 0, { maxChars: 520 });
+	assert.equal(partial.windowStart, 0);
+	assert.equal(partial.windowEnd, 3);
+	assert.equal(partial.deliveredFrom, 1);
+	assert.ok(!partial.text.includes("t0 "));
+	assert.ok(partial.text.includes("t1 "));
+	assert.ok(partial.text.includes("t2 "));
+
+	// Bound-mode skips of own turns do not shift deliveredFrom past kept parts
+	const boundMsgs = [user("u0", 1), asst("antigravity", "own", 2), asst("claude", "other", 3), user("now", 4)];
+	const boundRes = buildContextDigestResult(boundMsgs, 0, { bound: true, maxChars: 8000 });
+	assert.equal(boundRes.deliveredFrom, 0);
+});
+
+test("digest result: large compaction summary starves kept tail at 24k; raised cap preserves it (#41)", () => {
+	const msgs = [
+		compaction("s".repeat(15_000)),
+		...Array.from({ length: 6 }, (_, i) => user(`tail-${i} ${"x".repeat(4_000)}`, i + 1)),
+	];
+	const starved = buildContextDigestResult(msgs, 0, { bound: false, maxChars: 24_000, includeLast: true });
+	assert.ok(starved.text.includes("pi compaction summary"));
+	assert.ok(starved.text.includes("tail-5"), "newest tail turn must survive the 24k budget");
+	assert.ok(!starved.text.includes("tail-0"), "old kept turns drop under the 24k cap");
+	assert.equal(starved.deliveredFrom, 5, "only tail-4 and tail-5 fit beside the 15k summary");
+
+	const full = buildContextDigestResult(msgs, 0, { bound: false, maxChars: 80_000, includeLast: true });
+	assert.equal(full.deliveredFrom, 1, "raised cap keeps the whole post-compaction tail");
+	assert.ok(full.text.includes("tail-0"));
+	assert.ok(full.text.includes("tail-5"));
 });

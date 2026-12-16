@@ -7,7 +7,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig, saveConfig } from "../src/config.js";
+import {
+	DEFAULT_ACP_DIGEST_MAX_CHARS,
+	MAX_ACP_DIGEST_MAX_CHARS,
+	MIN_ACP_DIGEST_MAX_CHARS,
+	loadConfig,
+	saveConfig,
+} from "../src/config.js";
 
 function tmpConfig(): string {
 	return path.join(fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-cfg-")), "config.json");
@@ -195,6 +201,87 @@ test("legacy acp.permissions key is ignored on load and dropped on save", () => 
 		const acpRaw = raw.acp as Record<string, unknown>;
 		assert.equal("permissions" in acpRaw, false);
 	} finally {
+		rm(p);
+	}
+});
+
+test("acp.digestMaxChars defaults to 24000, honors valid range 4000..120000, warns and falls back on invalid", () => {
+	const p = tmpConfig();
+	const prev = process.env.AGY_ACP_DIGEST_MAX_CHARS;
+	delete process.env.AGY_ACP_DIGEST_MAX_CHARS;
+	try {
+		assert.equal(DEFAULT_ACP_DIGEST_MAX_CHARS, 24_000);
+		assert.equal(MIN_ACP_DIGEST_MAX_CHARS, 4_000);
+		assert.equal(MAX_ACP_DIGEST_MAX_CHARS, 120_000);
+
+		// Default when absent
+		const fresh = loadConfig(p);
+		assert.equal(fresh.acp.digestMaxChars, 24_000);
+		assert.equal(fresh.parseWarnings, undefined);
+
+		// Valid boundaries & mid-range
+		for (const v of [4_000, 64_000, 120_000]) {
+			fs.writeFileSync(p, JSON.stringify({ engine: "acp", acp: { digestMaxChars: v } }));
+			const c = loadConfig(p);
+			assert.equal(c.acp.digestMaxChars, v);
+			assert.equal(c.parseWarnings, undefined);
+		}
+
+		// Stringified valid integer
+		fs.writeFileSync(p, JSON.stringify({ engine: "acp", acp: { digestMaxChars: " 48000 " } }));
+		assert.equal(loadConfig(p).acp.digestMaxChars, 48_000);
+
+		// Invalid / out-of-range values fall back to 24000 and emit a parse warning
+		for (const bad of [3_999, 120_001, 0, -5_000, 24_000.5, "abc", true, {}]) {
+			fs.writeFileSync(p, JSON.stringify({ engine: "acp", acp: { digestMaxChars: bad } }));
+			const c = loadConfig(p);
+			assert.equal(c.acp.digestMaxChars, 24_000, `bad=${JSON.stringify(bad)} must fall back`);
+			assert.ok(
+				c.parseWarnings?.some((w) => w.includes("acp.digestMaxChars")),
+				`bad=${JSON.stringify(bad)} must warn`,
+			);
+		}
+	} finally {
+		if (prev === undefined) delete process.env.AGY_ACP_DIGEST_MAX_CHARS;
+		else process.env.AGY_ACP_DIGEST_MAX_CHARS = prev;
+		rm(p);
+	}
+});
+
+test("AGY_ACP_DIGEST_MAX_CHARS env overrides file, suppresses file warning, and is never baked by saveConfig", () => {
+	const p = tmpConfig();
+	const prev = process.env.AGY_ACP_DIGEST_MAX_CHARS;
+	try {
+		fs.writeFileSync(p, JSON.stringify({ engine: "acp", acp: { digestMaxChars: "bogus-in-file" } }));
+		process.env.AGY_ACP_DIGEST_MAX_CHARS = "80000";
+		const overridden = loadConfig(p);
+		assert.equal(overridden.acp.digestMaxChars, 80_000);
+		assert.equal(overridden.parseWarnings, undefined, "env override must suppress file warning");
+
+		// Invalid env warns under env name and falls back to 24000
+		process.env.AGY_ACP_DIGEST_MAX_CHARS = "999";
+		const badEnv = loadConfig(p);
+		assert.equal(badEnv.acp.digestMaxChars, 24_000);
+		assert.ok(badEnv.parseWarnings?.some((w) => w.includes("AGY_ACP_DIGEST_MAX_CHARS")));
+
+		// saveConfig merges partial acp patch without baking env override
+		fs.writeFileSync(p, JSON.stringify({ engine: "acp", acp: { bin: "/x", digestMaxChars: 50_000 } }));
+		process.env.AGY_ACP_DIGEST_MAX_CHARS = "100000";
+		const saved = saveConfig({ mode: "plan" }, p);
+		assert.equal(saved.acp.digestMaxChars, 50_000, "saveConfig return must not bake env");
+		const raw = JSON.parse(fs.readFileSync(p, "utf8")) as { acp: Record<string, unknown> };
+		assert.equal(raw.acp.digestMaxChars, 50_000, "disk must preserve file value, not env");
+		assert.equal(raw.acp.bin, "/x");
+
+		// Explicit partial acp patch updates digestMaxChars while keeping sibling keys
+		saveConfig({ acp: { digestMaxChars: 72_000 } }, p);
+		delete process.env.AGY_ACP_DIGEST_MAX_CHARS;
+		const reloaded = loadConfig(p);
+		assert.equal(reloaded.acp.digestMaxChars, 72_000);
+		assert.equal(reloaded.acp.bin, "/x");
+	} finally {
+		if (prev === undefined) delete process.env.AGY_ACP_DIGEST_MAX_CHARS;
+		else process.env.AGY_ACP_DIGEST_MAX_CHARS = prev;
 		rm(p);
 	}
 });

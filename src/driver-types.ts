@@ -38,6 +38,14 @@ export interface DriverTurnRequest extends DriverProfile {
 	 *  resource block instead of inline prompt text (G1 on ACP). Stream-json
 	 *  embeds the digest in the prompt string and ignores this. */
 	contextBlock?: { uri: string; text: string };
+	/** ACP only (issue #25): as-if-fresh variant of a bound turn (system prompt
+	 *  + full bound:false digest). Swapped in by AcpDriver if session/load
+	 *  fails and falls back to session/new, so a lost server session never
+	 *  ships a blind bound-mode prompt. */
+	fallback?: {
+		prompt: string;
+		contextBlock?: { uri: string; text: string };
+	};
 	signal?: AbortSignal;
 	/** Overall turn cap in minutes (default 10). Fractional values are valid
 	 *  (tests use sub-minute caps). 0 disables the cap. */
