@@ -296,7 +296,9 @@ When multiple Pi sessions share one Node process (in-process subagents or brief
 - One `SessionStore` writer per process for `sessions.json`.
 - One stable `streamSimple` dispatcher registered on the global `antigravity`
   provider that routes turns by `options.sessionId` (preferring the newest
-  member on reload overlap) and fails closed on zero or ambiguous sessions.
+  member on reload overlap), falls back to an `AbortSignal` claimed in
+  `session_before_compact` / `session_before_tree` for Pi's synthetic-id
+  summarizer calls, and fails closed on zero or ambiguous sessions.
 - One localhost MCP listener with per-session route tokens (`addRoute`) for ACP
   sessions, plus a shared `realmToken` used by per-PID files (`mcp_config.json`,
   `agy-mcp-<pid>/`, and `approval-hook-<pid>.js`) that routes only to an
