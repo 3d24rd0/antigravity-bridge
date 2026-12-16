@@ -106,11 +106,13 @@ import {
 	BASH_RUN_PREFIX,
 	buildFullPrompt,
 	buildContextDigest,
+	buildContextDigestResult,
 	blocksToText,
 	boundaryFingerprint,
 	compactionFingerprint,
 	digestMaxCharsForEngine,
 	findLastCompactionIdx,
+	ACP_DIGEST_MAX_CHARS,
 	DIGEST_MAX_CHARS,
 	DIGEST_TRUNCATION_FLOOR_CHARS,
 	STREAM_JSON_PROMPT_CAP,
@@ -120,6 +122,7 @@ import {
 	SYSTEM_PROMPT_END,
 	TOOL_PRIORITY_NOTE,
 	type DigestOptions,
+	type DigestResult,
 } from "./prompt-digest.js";
 
 export {
@@ -132,11 +135,13 @@ export {
 	BASH_RUN_PREFIX,
 	buildFullPrompt,
 	buildContextDigest,
+	buildContextDigestResult,
 	blocksToText,
 	boundaryFingerprint,
 	compactionFingerprint,
 	digestMaxCharsForEngine,
 	findLastCompactionIdx,
+	ACP_DIGEST_MAX_CHARS,
 	DIGEST_MAX_CHARS,
 	DIGEST_TRUNCATION_FLOOR_CHARS,
 	STREAM_JSON_PROMPT_CAP,
@@ -146,6 +151,7 @@ export {
 	SYSTEM_PROMPT_END,
 	TOOL_PRIORITY_NOTE,
 	type DigestOptions,
+	type DigestResult,
 };
 
 /** Build a fresh AssistantMessage shell for this turn. Mutated as blocks
