@@ -943,7 +943,7 @@ async function runTurnDriver(
 			}
 		}
 		const promptBytes = Buffer.byteLength(deliveredPrompt, "utf8") + inlineSysPromptBytes;
-		const maxChars = digestMaxCharsForEngine(deps.engine, promptBytes);
+		const maxChars = digestMaxCharsForEngine(deps.engine, promptBytes, config.acp.digestMaxChars);
 		// Late turns re-open the conversation with a synthetic prompt; the digest
 		// would re-send context agy already holds, so skip it. A compaction
 		// rotation is the opposite case: the rotated conversation holds nothing,
@@ -963,9 +963,9 @@ async function runTurnDriver(
 		if (!digestGate) {
 			gateClosedBy = late.length > 0 ? "late" : "config";
 		}
-		let digest = "";
+		let digestRes: DigestResult | undefined;
 		if (digestGate && !runTruncated) {
-			digest = buildContextDigest(context.messages, watermark, {
+			digestRes = buildContextDigestResult(context.messages, watermark, {
 				bound: Boolean(existing?.conversationId),
 				seenSummaryId: existing?.digestSummaryId,
 				// An exhausted budget (maxChars null) is decided by the byte guard
@@ -986,6 +986,7 @@ async function runTurnDriver(
 				includeLast: compactionResume,
 			});
 		}
+		const digest = digestRes?.text ?? "";
 		// Byte guard under the char cap: an over-cap prompt is silently dropped by
 		// agy and leaves the conversation permanently unresponsive, so an
 		// over-budget digest is skipped. The skip must NOT consume the pending
@@ -1039,6 +1040,20 @@ async function runTurnDriver(
 				}) !== "";
 		}
 		digestShipped = digestFinal !== "";
+		deps.log?.(
+			"digest",
+			{
+				engine: deps.engine,
+				bound: Boolean(existing?.conversationId),
+				maxChars,
+				bytes: digestFinal ? Buffer.byteLength(digestFinal, "utf8") : 0,
+				windowStart: digestRes?.windowStart,
+				windowEnd: digestRes?.windowEnd,
+				deliveredFrom: digestRes?.deliveredFrom,
+				shipped: digestShipped,
+			},
+			digestSkipped ? "warn" : "info",
+		);
 		// Nothing shipped => keep the stored identity; the same summary must not
 		// come back on the next turn.
 		if (digestFinal) {
@@ -1055,6 +1070,47 @@ async function runTurnDriver(
 		// The uri is suffixed per turn so a deduping server cannot serve stale
 		// content on turn 2+.
 		const embeddedDigest = deps.engine === "acp" && digestFinal ? digestFinal : undefined;
+		// The CURRENT binding always wins: a stranded result from an older
+		// conversation must not move this turn there (and then delete the
+		// binding it replaced). The strand's conversation is only a fallback
+		// when this session has no binding at all, so a late result still
+		// lands in the conversation that asked for it.
+		const requestConversation = existing?.conversationId ?? redeliveryConversation ?? null;
+		// Issue #25: an ACP session/load failure silently creates a fresh agy
+		// conversation mid-turn, and the bound-mode prompt (G10 gate closed by
+		// the binding, bound:true digest skipping own turns) would ship blind.
+		// This variant is built as-if-fresh (honoring digest & systemPrompt
+		// opt-outs); AcpDriver swaps it in only when session/load actually
+		// fails. stream-json cannot detect that drop, so it is ACP-only.
+		const acpFallback =
+			deps.engine === "acp" && requestConversation && late.length === 0
+				? (() => {
+						const fbSys =
+							config.systemPrompt && !isEphemeral
+								? getCurrentSystemPrompt(context.messages) || undefined
+								: undefined;
+						const freshDigest =
+							digestGate && !runTruncated
+								? buildContextDigestResult(context.messages, 0, {
+										bound: false,
+										maxChars: config.acp.digestMaxChars,
+										end: run.runStart,
+										includeLast: compactionResume,
+									})
+								: null;
+						// Both features off (or nothing to add): the variant would equal the plain prompt.
+						if (!fbSys && !freshDigest?.text) return undefined;
+						return {
+							prompt: buildFullPrompt(fbSys, "", deliveredPrompt),
+							contextBlock: freshDigest?.text
+								? {
+										uri: `urn:pi-bridge:context-digest/fresh/${messageCount}`,
+										text: `${DIGEST_PREAMBLE}\n\n${freshDigest.text}`,
+									}
+								: undefined,
+						};
+					})()
+				: undefined;
 		const fullPrompt =
 			late.length > 0
 				? buildLateResultPrompt(late, deliveredPrompt || undefined)
@@ -1068,15 +1124,11 @@ async function runTurnDriver(
 				skipPermissions: config.skipPermissions,
 				timeoutMin: config.turnTimeoutMin,
 				inactivityMin: config.inactivityTimeoutMin,
-				// The CURRENT binding always wins: a stranded result from an older
-				// conversation must not move this turn there (and then delete the
-				// binding it replaced). The strand's conversation is only a fallback
-				// when this session has no binding at all, so a late result still
-				// lands in the conversation that asked for it.
-				conversationId: existing?.conversationId ?? redeliveryConversation ?? null,
+				conversationId: requestConversation,
 				prompt: fullPrompt,
 				images: images.length > 0 || late.length > 0 ? [...images, ...late.flatMap((l) => l.images ?? [])] : undefined,
 				agent,
+				fallback: acpFallback,
 				contextBlock: embeddedDigest
 					? {
 							uri: `urn:pi-bridge:context-digest/${messageCount}`,

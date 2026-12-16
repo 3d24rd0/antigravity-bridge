@@ -32,7 +32,8 @@ async function runDriver(
 	opts: {
 		prompt?: string;
 		images?: Array<{ data: string; mimeType: string }>;
-		contextBlock?: { uri: string; title: string; text: string };
+		contextBlock?: { uri: string; title?: string; text: string };
+		fallback?: { prompt: string; contextBlock?: { uri: string; text: string } };
 		conversationId?: string | null;
 		timeoutMin?: number;
 		skipPermissions?: boolean;
@@ -76,6 +77,7 @@ async function runDriver(
 		prompt: opts.prompt ?? "hi",
 		images: opts.images,
 		contextBlock: opts.contextBlock,
+		fallback: opts.fallback,
 		timeoutMin: opts.timeoutMin,
 		signal: opts.signal ?? controller.signal,
 	});
@@ -228,6 +230,62 @@ describe("acp/driver load replay (run 6 rules)", () => {
 		const outcome = await run.handle.outcome;
 		assert.equal(outcome.status, "OK");
 		assert.equal(outcome.conversationId, SESSION_ID);
+	});
+
+	test("load failure swaps in request.fallback (prompt + contextBlock) and logs session-load-fallback-applied", async () => {
+		const events: Array<{ msg: string; data: unknown }> = [];
+		const run = await tracked("load-fails", {
+			conversationId: "gone",
+			prompt: "bound prompt",
+			fallback: {
+				prompt: "fresh fallback prompt",
+				contextBlock: { uri: "urn:pi-bridge:context-digest/fresh/3", text: "full fresh digest" },
+			},
+			log: (msg, data) => events.push({ msg, data }),
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		assert.equal(outcome.conversationId, SESSION_ID);
+		assert.ok(
+			events.some((e) => e.msg === "session-load-fallback-applied"),
+			"must log session-load-fallback-applied",
+		);
+		const promptReq = sentRequests(run._logPath).find((r) => r.method === "session/prompt") as {
+			params: { prompt: Array<{ type: string; text?: string; resource?: { uri: string; text: string } }> };
+		};
+		assert.ok(promptReq, "session/prompt must have been sent");
+		const textBlock = promptReq.params.prompt.find((b) => b.type === "text");
+		const resBlock = promptReq.params.prompt.find((b) => b.type === "resource");
+		assert.equal(textBlock?.text, "fresh fallback prompt");
+		assert.equal(resBlock?.resource?.uri, "urn:pi-bridge:context-digest/fresh/3");
+		assert.equal(resBlock?.resource?.text, "full fresh digest");
+	});
+
+	test("successful session/load ignores request.fallback and ships the bound prompt", async () => {
+		const events: Array<{ msg: string; data: unknown }> = [];
+		const run = await tracked("load-replay", {
+			conversationId: SESSION_ID,
+			prompt: "bound prompt",
+			fallback: {
+				prompt: "fresh fallback prompt",
+				contextBlock: { uri: "urn:pi-bridge:context-digest/fresh/3", text: "full fresh digest" },
+			},
+			log: (msg, data) => events.push({ msg, data }),
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.status, "OK");
+		assert.equal(
+			events.some((e) => e.msg === "session-load-fallback-applied"),
+			false,
+			"must not apply fallback when session/load succeeds",
+		);
+		const promptReq = sentRequests(run._logPath).find((r) => r.method === "session/prompt") as {
+			params: { prompt: Array<{ type: string; text?: string; resource?: { uri: string; text: string } }> };
+		};
+		const textBlock = promptReq.params.prompt.find((b) => b.type === "text");
+		const resBlock = promptReq.params.prompt.find((b) => b.type === "resource");
+		assert.equal(textBlock?.text, "bound prompt");
+		assert.equal(resBlock, undefined);
 	});
 });
 
