@@ -1143,6 +1143,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			console.error(`[antigravity-bridge] MCP tool bridge disabled: ${r.reason}`);
 		}
 	});
+	pi.on("session_before_compact", (event) => {
+		// pi passes a synthetic routing id into the summary call; without the
+		// claim the realm router would refuse it whenever several sessions are
+		// live (issue #60). Same pin for /tree branch summaries below.
+		if (event.signal) realmSession?.claim(event.signal);
+	});
+	pi.on("session_before_tree", (event) => {
+		if (event.signal) realmSession?.claim(event.signal);
+	});
 	pi.on("session_shutdown", async () => {
 		// The UI is going away; a later auth-url must fall back to stderr
 		// instead of toasting into a dead UI (where it would be lost).

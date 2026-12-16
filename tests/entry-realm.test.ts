@@ -311,4 +311,57 @@ describe("entry multi-session realm isolation (S3)", () => {
 		expect(fs.existsSync(approvalHookScriptPath())).toBe(false);
 		expect(state.flush).toHaveBeenCalled();
 	});
+
+	it("wires session_before_compact and session_before_tree to claim event.signal for multi-session summarizers", async () => {
+		state.tmpLogsDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-entry-realm-"));
+		const parent = makeFakePi("parent_tool");
+		const child = makeFakePi("child_tool");
+
+		await entry(parent.pi as never);
+		await entry(child.pi as never);
+
+		const parentCtx = makeSessionCtx("sess-parent", async () => "Allow once");
+		const childCtx = makeSessionCtx("sess-child", async () => "Allow once");
+		for (const fn of parent.handlers.session_start) await fn({}, parentCtx);
+		for (const fn of child.handlers.session_start) await fn({}, childCtx);
+
+		expect(parent.handlers.session_before_compact?.length).toBeGreaterThan(0);
+		expect(parent.handlers.session_before_tree?.length).toBeGreaterThan(0);
+		expect(child.handlers.session_before_compact?.length).toBeGreaterThan(0);
+		expect(child.handlers.session_before_tree?.length).toBeGreaterThan(0);
+
+		const compactSignal = new AbortController().signal;
+		const treeSignal = new AbortController().signal;
+		for (const fn of child.handlers.session_before_compact) await fn({ signal: compactSignal }, childCtx);
+		for (const fn of parent.handlers.session_before_tree) await fn({ signal: treeSignal }, parentCtx);
+
+		// Calling the shared realm streamSimple with a synthetic sessionId and claimed signal
+		// must NOT fail with "Antigravity bridge: no live session in this process".
+		const streamSimple = parent.providers[0].config.streamSimple as (
+			model: unknown,
+			context: unknown,
+			options?: { sessionId?: string; signal?: AbortSignal },
+		) => AsyncIterable<{ type: string; error?: { errorMessage?: string } }>;
+		const fakeModel = { id: "gemini-3-flash-acp", api: "agy-bridge", provider: "antigravity" };
+
+		const runRefusalCheck = async (signal: AbortSignal) => {
+			const s = streamSimple(fakeModel, { messages: [] }, { sessionId: "synthetic-summary-id", signal });
+			for await (const ev of s) {
+				if (ev.type === "error") return ev.error?.errorMessage ?? "";
+			}
+			return "";
+		};
+
+		const compactErr = await runRefusalCheck(compactSignal);
+		const treeErr = await runRefusalCheck(treeSignal);
+		expect(compactErr).not.toMatch(/no live session/i);
+		expect(treeErr).not.toMatch(/no live session/i);
+
+		// Unclaimed synthetic sessionId still refuses with "no live session"
+		const unclaimedErr = await runRefusalCheck(new AbortController().signal);
+		expect(unclaimedErr).toMatch(/no live session/i);
+
+		for (const fn of child.handlers.session_shutdown) await fn({}, childCtx);
+		for (const fn of parent.handlers.session_shutdown) await fn({}, parentCtx);
+	});
 });

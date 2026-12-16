@@ -169,6 +169,55 @@ describe("runtime: streamSimple routing", () => {
 		await a.leave();
 		await b.leave();
 	});
+
+	it("routes summarizer calls by claimed AbortSignal, keeps exact/prefix precedence, and ignores departed members", async () => {
+		const realm = bridgeRealm();
+		const compactSignal = new AbortController().signal;
+		const a = realm.join(makePort({ id: "sess-a", tag: "from-a" }));
+		const b = realm.join(makePort({ id: "sess-b", tag: "from-b" }));
+
+		// Session B compacts: synthetic sessionId + its own AbortSignal
+		b.claim(compactSignal);
+		const compacted = await collectFinal(
+			realm.streamSimple(FAKE_MODEL, EMPTY_CONTEXT, { sessionId: "0197ffff-7bbc-7f00-0000-000000000000", signal: compactSignal }),
+		);
+		expect(compacted.stopReason).toBe("stop");
+		expect(compacted.content[0]).toEqual({ type: "text", text: "from-b" });
+
+		// Missing sessionId with claimed signal also routes to claimant
+		const noId = await collectFinal(realm.streamSimple(FAKE_MODEL, EMPTY_CONTEXT, { signal: compactSignal }));
+		expect(noId.stopReason).toBe("stop");
+		expect(noId.content[0]).toEqual({ type: "text", text: "from-b" });
+
+		// Exact and prefixed sessionId still outrank a claim held by another member
+		const exact = await collectFinal(
+			realm.streamSimple(FAKE_MODEL, EMPTY_CONTEXT, { sessionId: "sess-a", signal: compactSignal }),
+		);
+		expect(exact.content[0]).toEqual({ type: "text", text: "from-a" });
+		const prefixed = await collectFinal(
+			realm.streamSimple(FAKE_MODEL, EMPTY_CONTEXT, { sessionId: "sess-a:sub", signal: compactSignal }),
+		);
+		expect(prefixed.content[0]).toEqual({ type: "text", text: "from-a" });
+
+		// Unclaimed synthetic id still fails closed in multi-session realm
+		const unclaimed = await collectFinal(
+			realm.streamSimple(FAKE_MODEL, EMPTY_CONTEXT, { sessionId: "synthetic-unclaimed", signal: new AbortController().signal }),
+		);
+		expect(unclaimed.stopReason).toBe("error");
+
+		// Claim from a departed member routes nowhere (fails closed)
+		const deadSignal = new AbortController().signal;
+		const c = realm.join(makePort({ id: "sess-c", tag: "from-c" }));
+		c.claim(deadSignal);
+		await c.leave();
+		const dead = await collectFinal(
+			realm.streamSimple(FAKE_MODEL, EMPTY_CONTEXT, { sessionId: "synthetic-dead", signal: deadSignal }),
+		);
+		expect(dead.stopReason).toBe("error");
+
+		await a.leave();
+		await b.leave();
+	});
 });
 
 describe("runtime: shared MCP listener, refcounted teardown, and fail-closed realm routing", () => {
