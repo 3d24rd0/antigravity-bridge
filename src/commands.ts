@@ -862,7 +862,7 @@ export function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 						"info",
 					);
 				} else {
-					ui?.notify(`bridge: ${loadConfig().bridgeTools}\nusage: /agy bridge all|mcp|none\n  all: active non-builtin pi tools. mcp: active pi-mcp-adapter tools + skills. none: bridge off.`, "info");
+					ui?.notify(`bridge: ${loadConfig().bridgeTools}\nusage: /agy bridge all|mcp|none\n  all: active pi tools except core builtins (pi 1.x builtin MCP and tool_search tools bridge too). mcp: active pi-mcp-adapter, pi 1.x builtin MCP and tool_search tools + skills. none: bridge off.`, "info");
 				}
 				return;
 			}
@@ -1054,7 +1054,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			id: "bridge",
 			label: "Bridge tools",
 			description:
-				"Which pi tools the MCP bridge exposes to agy. all: every non-builtin tool (default). mcp: pi-mcp-adapter tools + skills. none: bridge off.",
+				"Which pi tools the MCP bridge exposes to agy. all: every pi tool except core builtins (pi 1.x builtin MCP and tool_search tools bridge too; default). mcp: pi-mcp-adapter, pi 1.x builtin MCP and tool_search tools + skills. none: bridge off.",
 			currentValue: config.bridgeTools,
 			values: ["all", "mcp", "none"],
 		},

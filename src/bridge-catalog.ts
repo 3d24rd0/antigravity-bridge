@@ -4,7 +4,25 @@ export interface BridgeToolInfo {
 	name: string;
 	description?: string;
 	parameters?: object;
-	sourceInfo?: { source?: string };
+	// Pi 1.x carries the full source identity: core builtins and builtin
+	// extensions share source "builtin"; only path distinguishes them.
+	sourceInfo?: { source?: string; path?: string };
+}
+
+/** Pi 1.x builtin extensions whose tools run pi-side (the engine has no native
+ *  twin), so they bridge on both engines (issue #34). Exact-path allowlist so
+ *  near-miss paths and core builtins stay filtered out. */
+const PI_BUILTIN_MCP_PATHS = new Set(["builtin:mcp", "builtin:tool-search"]);
+
+function isBuiltinMcp(tool: BridgeToolInfo): boolean {
+	const info = tool.sourceInfo;
+	return info?.source === "builtin" && PI_BUILTIN_MCP_PATHS.has(info.path ?? "");
+}
+
+/** Core builtins (builtin:read, builtin:bash, builtin:powershell, builtin:codemode, ...).
+ *  Builtin MCP/discovery tools run pi-side and are not core builtins for filtering. */
+function isCoreBuiltin(tool: BridgeToolInfo): boolean {
+	return tool.sourceInfo?.source === "builtin" && !isBuiltinMcp(tool);
 }
 
 /** Prefixes of tools that are strictly for Pi's internal orchestrator and must never be bridged into agy.
@@ -59,7 +77,7 @@ export function bridgedPiTools(
 		enabled.has(tool.name) && !hidden.has(tool.name) &&
 		!isExcludedBridgeTool(tool.name) &&
 		(mode === "mcp"
-			? /pi-mcp-adapter/.test(tool.sourceInfo?.source ?? "")
-			: tool.sourceInfo?.source !== "builtin"),
+			? /pi-mcp-adapter/.test(tool.sourceInfo?.source ?? "") || isBuiltinMcp(tool)
+			: !isCoreBuiltin(tool)),
 	);
 }

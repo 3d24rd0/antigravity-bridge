@@ -158,21 +158,27 @@ import { approvalHookScriptPath, __resetRealmForTests } from "../src/runtime.js"
 function makeFakePi(toolName: string) {
 	const handlers: Record<string, Array<(...args: any[]) => unknown>> = {};
 	const providers: Array<{ name: string; config: { streamSimple: unknown } }> = [];
+	const tools: Array<Record<string, unknown>> = [];
+	const renderers: Record<string, (...args: any[]) => unknown> = {};
 	const pi = {
 		on: (name: string, fn: (...args: any[]) => unknown) => {
 			(handlers[name] ??= []).push(fn);
 		},
-		registerEntryRenderer: () => {},
+		registerEntryRenderer: (name: string, fn: (...args: any[]) => unknown) => {
+			renderers[name] = fn;
+		},
 		registerProvider: (name: string, config: { streamSimple: unknown }) => {
 			providers.push({ name, config });
 		},
 		registerCommand: () => {},
-		registerTool: () => {},
+		registerTool: (def: Record<string, unknown>) => {
+			tools.push(def);
+		},
 		events: { emit: () => {} },
 		getAllTools: () => [{ name: toolName, description: toolName, parameters: { type: "object", properties: {} } }],
 		getActiveTools: () => [toolName],
 	};
-	return { pi, handlers, providers };
+	return { pi, handlers, providers, tools, renderers };
 }
 
 function makeSessionCtx(sessionId: string, onSelect: () => Promise<string | undefined>) {
@@ -363,5 +369,59 @@ describe("entry multi-session realm isolation (S3)", () => {
 
 		for (const fn of child.handlers.session_shutdown) await fn({}, childCtx);
 		for (const fn of parent.handlers.session_shutdown) await fn({}, parentCtx);
+	});
+
+	it("hides antigravity replay wrapper (v1.17.1), renders native query, and folds native fileOps in session_before_compact (#32)", async () => {
+		state.tmpLogsDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-entry-realm-"));
+		const fake = makeFakePi("my_tool");
+		await entry(fake.pi as never);
+
+		// v1.17.1: replay wrapper stays registered & active, but omitted from model declarations and codemode.
+		const replayTool = fake.tools.find((t) => t.name === "antigravity");
+		expect(replayTool).toBeDefined();
+		expect(replayTool?.exposure).toBe("model-only");
+		const prepareLoadout = replayTool?.prepareLoadout as (() => { hiddenDeclarations?: string[] }) | undefined;
+		expect(prepareLoadout?.()).toEqual({ hiddenDeclarations: ["antigravity"] });
+
+		// #32: agy-native-event renderer displays query when path is absent.
+		const renderer = fake.renderers["agy-native-event"];
+		expect(renderer).toBeTypeOf("function");
+		const theme = { fg: (_token: string, text: string) => text };
+		const rendered = renderer(
+			{ data: { name: "grep_search", status: "completed", query: "findNeedle" } },
+			{ expanded: false },
+			theme,
+		) as { render: (w: number) => string[] };
+		expect(rendered.render(120).join("\n")).toContain("findNeedle");
+
+		// #32: session_before_compact folds completed native ACP file activity into preparation.fileOps.
+		const ctx = makeSessionCtx("sess-compact", async () => "Allow once");
+		for (const fn of fake.handlers.session_start) await fn({}, ctx);
+
+		const fileOps = { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() };
+		const branchEntries = [
+			{
+				type: "custom",
+				customType: "agy-native-event",
+				data: { name: "view_file", status: "completed", path: "/repo/read-me.ts" },
+			},
+			{
+				type: "custom",
+				customType: "agy-native-event",
+				data: { name: "replace_file_content", status: "completed", path: "/repo/edit-me.ts" },
+			},
+			{
+				type: "custom",
+				customType: "agy-native-event",
+				data: { name: "view_file", status: "completed", mcpServer: "gh", path: "/repo/mcp-skip.ts" },
+			},
+		];
+		for (const fn of fake.handlers.session_before_compact) {
+			await fn({ signal: new AbortController().signal, branchEntries, preparation: { fileOps } }, ctx);
+		}
+		expect([...fileOps.read]).toEqual(["/repo/read-me.ts"]);
+		expect([...fileOps.edited]).toEqual(["/repo/edit-me.ts"]);
+
+		for (const fn of fake.handlers.session_shutdown) await fn({}, ctx);
 	});
 });

@@ -43,6 +43,8 @@ import {
 } from "./models.js";
 import { acpLoginPending, registerAgyCommand } from "./commands.js";
 import { hasAntigravityAuthMetadata } from "./auth-state.js";
+import { collectNativeFileOps } from "./native-fileops.js";
+import { preemptParkedTurnForCompaction } from "./compaction-preempt.js";
 import { captureUiSink, notifySafely, setStatusSafely, type UiSink } from "./session-ui.js";
 import { AUTH_URL_FILE_HINT, detectAuthEnvironment, tunnelCommand } from "./acp/auth-guide.js";
 import {
@@ -433,7 +435,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			// display text). The name is NOT a fallback here - it rendered "ls ls"
 			// duplication whenever the event carried neither path nor command.
 			const firstLine = (value: string | undefined): string | undefined => value?.split(/\r?\n/, 1)[0].trim() || undefined;
-			const detail = event?.path ? path.basename(event.path) : firstLine(event?.command) ?? firstLine(event?.output);
+			const detail = event?.path ? path.basename(event.path) : firstLine(event?.query) ?? firstLine(event?.command) ?? firstLine(event?.output);
 			const status = event?.status === "failed" ? theme.fg("error", "✗") : theme.fg("success", "✓");
 			const lines = [`${status} ${theme.fg("toolTitle", event?.name ?? "Antigravity")}${detail ? ` ${theme.fg("muted", detail.slice(0, 160))}` : ""}`];
 			if (expanded) {
@@ -497,11 +499,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		pendingNativeTools = Math.max(0, pendingNativeTools - 1);
 		if (pendingNativeTools === 0) setStatusSafely(activeUi, "agy-native", undefined);
 		// Bound persisted session size; the ACP result and diff may be megabytes.
+		// path stays whole: the compaction fileOps (#32) fold it verbatim.
 		pi.appendEntry<NativeDisplayEvent>("agy-native-event", {
 			...event,
 			output: event.output?.slice(0, 4000),
 			diff: event.diff?.slice(0, 12000),
 			command: event.command?.slice(0, 500),
+			query: event.query?.slice(0, 500),
 		});
 	};
 	// Native re-exec only emits for builtins actually active in the session;
@@ -676,10 +680,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// toolCalls against it (never re-executed - execute() replays the output
 	// agy already recorded). Empty description on purpose: no model should
 	// call it, it exists so pi renders proper toolCall/toolResult cards.
+	// It must stay active, since pi executes only active tools and the
+	// provider's emitted calls would otherwise fail "not found", but
+	// prepareLoadout leaves its declaration out of every model request and
+	// model-only exposure keeps it out of codemode's callable catalog.
 	pi.registerTool({
 		name: "antigravity",
 		label: "Antigravity",
 		description: "",
+		exposure: "model-only",
+		prepareLoadout: () => ({ hiddenDeclarations: ["antigravity"] }),
 		parameters: Type.Object({
 			tool: Type.String({ description: "agy tool name that produced this step." }),
 			key: Type.String({ description: "Internal replay key. Do not fabricate." }),
@@ -1175,11 +1185,41 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			console.error(`[antigravity-bridge] MCP tool bridge disabled: ${r.reason}`);
 		}
 	});
-	pi.on("session_before_compact", (event) => {
+	pi.on("session_before_compact", async (event) => {
 		// pi passes a synthetic routing id into the summary call; without the
 		// claim the realm router would refuse it whenever several sessions are
-		// live (issue #60). Same pin for /tree branch summaries below.
+		// live (issue #60). Claim synchronously before any await.
 		if (event.signal) realmSession?.claim(event.signal);
+		try {
+			// Native ACP activity lives only in display entries the summarizer
+			// never sees; fileOps is what carries it into the summary (#32).
+			// Older peer builds or minimal harnesses may omit preparation/branchEntries.
+			if (event.preparation?.fileOps) {
+				collectNativeFileOps(event.branchEntries ?? [], event.preparation.fileOps);
+			}
+		} catch (err) {
+			fileLog.log("native-fileops-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
+		}
+		try {
+			// A parked turn can only be unparked by the continuation the
+			// summarizer itself blocks, so close it before the summary runs (#33).
+			const preempted = await preemptParkedTurnForCompaction(activeDriver(), roundTrips, {
+				log: (msg, data, level) => fileLog.log(msg, data, level ?? "info"),
+			});
+			if (preempted && activeUi) {
+				notifySafely(
+					activeUi,
+					"Compaction interrupted a parked agy turn; its tool results will be re-sent to the next agy conversation.",
+					"warning",
+				);
+			}
+		} catch (err) {
+			fileLog.log(
+				"compaction-preempt-error",
+				{ error: err instanceof Error ? err.message : String(err) },
+				"warn",
+			);
+		}
 	});
 	pi.on("session_before_tree", (event) => {
 		if (event.signal) realmSession?.claim(event.signal);
