@@ -21,7 +21,7 @@ export interface QuotaNotice {
 // ("Third-party quota reached", issue #39) but stays letter-initial, so a
 // leading dash cannot open it.
 const NOTICE_PATTERN = /^\s*(?:⚠\s*)?(?:[a-z][a-z-]*\s+)?quota\s+(?:reached|exhausted|exceeded|limit reached)/i;
-const RESET_PATTERN = /resets?\s+in\s+((?:\d+h)?(?:\d+m)?(?:\d+s))/i;
+const RESET_PATTERN = /resets?\s+in\s+(\d+h(?:\d+m)?(?:\d+s)?|\d+m(?:\d+s)?|\d+s)\b/i;
 const NOTICE_MAX_CHARS = 400;
 
 /** Classify a settled driver response as a quota-exhaustion notice.
@@ -52,12 +52,4 @@ export function detectStrictQuotaNotice(response: string): QuotaNotice | undefin
 export function quotaErrorMessage(notice: QuotaNotice): string {
 	const reset = notice.resetsIn ? `; resets in ${notice.resetsIn}` : "";
 	return `agy rate limit (ResourceExhausted): Antigravity quota exhausted${reset}`;
-}
-
-// Legacy helper retained until provider.ts switches to detectQuotaNotice/detectStrictQuotaNotice.
-export function quotaNoticeError(text: string): string | undefined {
-	if (text.length > 400) return undefined;
-	const match = /^\s*(?:⚠\s*)?Individual\s+quota\s+reached\.\s+Please\s+upgrade\s+your\s+subscription\s+to\s+increase\s+your\s+limits\.(?:\s+Resets\s+in\s+((?:\d{1,4}h)?(?:\d{1,2}m)?(?:\d{1,2}s)?))?\s*$/i.exec(text);
-	if (!match || (match[1] !== undefined && !match[1])) return undefined;
-	return `agy rate limit (ResourceExhausted): Antigravity quota exhausted${match[1] ? `; resets in ${match[1]}` : ""}`;
 }

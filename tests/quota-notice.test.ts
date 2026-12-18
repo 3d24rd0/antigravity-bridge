@@ -26,6 +26,9 @@ test("detectQuotaNotice: matches Individual, Third-party (#39), optional glyph, 
 		{},
 	);
 	assert.deepEqual(detectQuotaNotice("Quota exhausted. Reset in 5m30s"), { resetsIn: "5m30s" });
+	assert.deepEqual(detectQuotaNotice("Quota exhausted. Resets in 5m"), { resetsIn: "5m" });
+	assert.deepEqual(detectQuotaNotice("Quota exhausted. Resets in 2h"), { resetsIn: "2h" });
+	assert.deepEqual(detectQuotaNotice("Quota exhausted. Resets in 5minutes"), {});
 	assert.deepEqual(detectQuotaNotice("Quota limit reached. Resets in 45s"), { resetsIn: "45s" });
 	assert.deepEqual(detectQuotaNotice("⚠ Account quota exceeded."), {});
 });
