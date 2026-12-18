@@ -44,7 +44,21 @@ import { TurnDiffContext, createExecGitOps, formatInlineDiff, parseEditToolInput
 import { stageSyspromptAgent } from "./sysprompt-agent.js";
 import { estimateTranscriptTokens } from "./acp/usage-estimate.js";
 import { buildQuotaHeaders, getLastQuotaReport } from "./usage.js";
-import { quotaNoticeError } from "./quota-notice.js";
+import {
+	STRICT_SIGNATURE,
+	detectQuotaNotice,
+	detectStrictQuotaNotice,
+	quotaErrorMessage,
+	type QuotaNotice,
+} from "./quota-notice.js";
+import {
+	authErrorMessage,
+	detectAuthNotice,
+	detectStrictAuthNotice,
+	isAuthErrorMessage,
+} from "./auth-state.js";
+import { detectExecutorNotice, executorErrorMessage } from "./executor-notice.js";
+import { quotaMemoArm, quotaMemoRemaining } from "./quota-memo.js";
 
 const DEFAULT_TIMEOUT_MIN = 10;
 
@@ -1145,7 +1159,7 @@ async function runTurnDriver(
 			// callId and stay consumed, as before).
 			for (const l of late) if (l.callId) deps.roundTrips.unclaim(l.callId);
 			deps.log?.("turn-error", { reason: "driver-start-failed", error: msg }, "error");
-			finalize(stream, blocks, "error", `agy failed to start: ${msg}`);
+			finalize(stream, blocks, "error", isAuthErrorMessage(msg) ? authErrorMessage() : `agy failed to start: ${msg}`);
 			return;
 		}
 	}
@@ -1184,12 +1198,22 @@ async function runTurnDriver(
 		contextInputTokens,
 	};
 
-	let textOnly = !isContinuation;
+	// After thought/tool activity (or a parked tool continuation), only the
+	// strict agy notice signatures reclassify, checked against the text emitted
+	// after the last non-text activity (tailText); text-only turns keep loose
+	// detection.
+	let sawToolOrThought = isContinuation;
+	let tailText = "";
 	const drainTurn = async (h: TurnHandle): Promise<"parked" | undefined> => {
 		for (;;) {
 			const activity = await h.next();
 			if (!activity) break;
-			if (activity.type !== "text" && activity.type !== "usage") textOnly = false;
+			if (activity.type === "text") {
+				tailText += activity.delta;
+			} else if (activity.type !== "usage") {
+				sawToolOrThought = true;
+				tailText = "";
+			}
 			if (consumeActivity(stream, blocks, activity, diffCtx, cwd, feats) === "parked") return "parked";
 		}
 	};
@@ -1294,12 +1318,66 @@ async function runTurnDriver(
 		finalize(stream, blocks, "error", dropped);
 		return;
 	}
+	type ReclassifiedNotice =
+		| { kind: "quota"; notice: QuotaNotice; message: string; armMemo: boolean }
+		| { kind: "auth"; message: string }
+		| { kind: "executor"; message: string; raw: string };
+	// Reclassify settled upstream quota/auth/executor notices instead of letting
+	// them land as successful replies. Loose detection on text-only turns,
+	// strict signatures after thought/tool activity (tailText backed up by
+	// outcome.response). Priority order: Quota -> Auth -> Executor so a
+	// text-only "⚠ UNAUTHENTICATED (code 401): ..." stays fail-fast auth.
+	const classifyNotice = (o: TurnOutcome): ReclassifiedNotice | undefined => {
+		if (o.status !== "OK" || o.aborted) return undefined;
+		const streamedText = partial.content
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("");
+		// Only reconcile a result that extends the visible stream; divergent text
+		// would otherwise misclassify an ordinary answer containing the notice.
+		const settledText = !o.response
+			? streamedText
+			: o.response.startsWith(streamedText)
+				? o.response
+				: "";
+		const quota = sawToolOrThought
+			? detectStrictQuotaNotice(tailText) || detectStrictQuotaNotice(o.response)
+			: detectQuotaNotice(settledText);
+		if (quota) {
+			// Arming requires the agy signature (shared by every known agy copy):
+			// a loose shape match that is really quoted prose must settle as the
+			// old one-turn error, not block the model for the quoted window.
+			const sigSource = sawToolOrThought ? `${tailText}\n${o.response}` : settledText;
+			return {
+				kind: "quota",
+				notice: quota,
+				message: quotaErrorMessage(quota),
+				armMemo: Boolean(quota.resetsIn && STRICT_SIGNATURE.test(sigSource)),
+			};
+		}
+		const auth = sawToolOrThought
+			? detectStrictAuthNotice(tailText) || detectStrictAuthNotice(o.response)
+			: detectAuthNotice(settledText);
+		if (auth) {
+			return { kind: "auth", message: authErrorMessage() };
+		}
+		const executorTarget = sawToolOrThought ? o.response : settledText;
+		if (detectExecutorNotice(tailText) || detectExecutorNotice(executorTarget)) {
+			return {
+				kind: "executor",
+				message: executorErrorMessage(),
+				raw: (o.response || tailText || streamedText).trim().slice(0, 200),
+			};
+		}
+		return undefined;
+	};
+	let notice = classifyNotice(outcome);
 	// Gap closer: the result landed while the turn was still live (reentry
 	// above), the turn ended, and the model never polled. Same strand, same
 	// fix: sweep and deliver as a late run in the same conversation. Single
 	// shot: claims are single-use, so a re-delivered strand cannot reappear
 	// here; a late run that parks hands recovery to the next pi pass.
-	if (!isEphemeral && isContinuation && outcome.status === "OK" && !outcome.aborted) {
+	if (!isEphemeral && isContinuation && outcome.status === "OK" && !outcome.aborted && !notice) {
 		const more = collectStranded();
 		if (more.length > 0) {
 			const conv = outcome.conversationId ?? existing?.conversationId ?? redeliveryConversation ?? null;
@@ -1320,6 +1398,7 @@ async function runTurnDriver(
 					signal: options?.signal,
 					contextInputTokens,
 				});
+				tailText = "";
 				if ((await drainTurn(lateHandle)) === "parked") return;
 				outcome = await lateHandle.outcome;
 				const lateDropped = droppedTurnError(outcome);
@@ -1327,6 +1406,7 @@ async function runTurnDriver(
 					finalize(stream, blocks, "error", lateDropped);
 					return;
 				}
+				notice = classifyNotice(outcome);
 			} catch (err) {
 				// Release the claims so the next pass can retry the delivery.
 				for (const l of more) if (l.callId) deps.roundTrips.unclaim(l.callId);
@@ -1338,14 +1418,6 @@ async function runTurnDriver(
 			}
 		}
 	}
-	const streamedText = partial.content
-		.filter((b): b is { type: "text"; text: string } => b.type === "text")
-		.map((b) => b.text).join("");
-	// Only reconcile a result that extends the visible stream; divergent text
-	// would otherwise misclassify an ordinary answer containing the notice.
-	const settledText = !outcome.response ? streamedText : outcome.response.startsWith(streamedText) ? outcome.response : "";
-	const quotaError = outcome.status === "OK" && !outcome.aborted && textOnly
-		? quotaNoticeError(settledText) : undefined;
 	if (outcome.conversationId && !isEphemeral) {
 		// A different id than the stored one means the driver recreated the
 		// conversation under us (ACP session-load fallback, stream-json CLI
@@ -1358,7 +1430,7 @@ async function runTurnDriver(
 		if (existing?.conversationId && outcome.conversationId !== existing.conversationId) {
 			store.delete(key);
 			stagedAgentByConversation.delete(existing.conversationId);
-		} else if (outcome.status === "OK" && !outcome.aborted && !quotaError) {
+		} else if (outcome.status === "OK" && !outcome.aborted && !notice) {
 			if (rotationGuardArmed()) {
 				// S2/S3 (upstream 1.13.0): a session rotation landed while this
 				// pass was parked in (or redelivering into) the OLD conversation.
@@ -1442,11 +1514,26 @@ async function runTurnDriver(
 		return;
 	}
 	if (outcome.status === "ERROR") {
-		finalize(stream, blocks, "error", outcome.error ?? "agy turn failed");
+		finalize(
+			stream,
+			blocks,
+			"error",
+			outcome.error && isAuthErrorMessage(outcome.error) ? authErrorMessage() : outcome.error ?? "agy turn failed",
+		);
 		return;
 	}
-	if (quotaError) {
-		finalize(stream, blocks, "error", quotaError);
+	if (notice) {
+		if (notice.kind === "quota") {
+			if (notice.armMemo && notice.notice.resetsIn) {
+				quotaMemoArm(model.id, notice.notice.resetsIn);
+			}
+			deps.log?.("turn-error", { reason: "quota-exhausted", resetsIn: notice.notice.resetsIn ?? null }, "error");
+		} else if (notice.kind === "auth") {
+			deps.log?.("turn-error", { reason: "auth-expired" }, "error");
+		} else {
+			deps.log?.("turn-error", { reason: "backend-notice", notice: notice.raw }, "error");
+		}
+		finalize(stream, blocks, "error", notice.message);
 		return;
 	}
 	// A parked-turn recovery settles OK with the full answer in outcome.response
@@ -1570,6 +1657,24 @@ export function createStreamSimple(
 			return stream;
 		}
 		if (selected && roundTrips) {
+			// Issue #61: a live quota-reset memo fails the attempt before any agy
+			// spawn, with the identical retryable wording so pi's retry
+			// classification and provider failover are unchanged. Pending parks
+			// bypass the memo: their toolResult continuations must reach agy to
+			// resolve, or the park strands until its timeout.
+			const memoReset = roundTrips.pendingIds.length === 0 ? quotaMemoRemaining(model.id) : undefined;
+			if (memoReset) {
+				deps.log?.("turn-error", { reason: "quota-exhausted", resetsIn: memoReset }, "error");
+				const partial = newAssistant(model);
+				const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
+				finalize(
+					stream,
+					blocks,
+					"error",
+					`${quotaErrorMessage({ resetsIn: memoReset })}; restart pi to force a fresh attempt`,
+				);
+				return stream;
+			}
 			void runTurnDriver(stream, model, context, options, entries, store, {
 				driver: selected,
 				roundTrips,

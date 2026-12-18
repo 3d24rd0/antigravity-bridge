@@ -42,6 +42,7 @@ import {
 	type AgyModelEntry,
 } from "./models.js";
 import { acpLoginPending, registerAgyCommand } from "./commands.js";
+import { hasAntigravityAuthMetadata } from "./auth-state.js";
 import { captureUiSink, notifySafely, setStatusSafely, type UiSink } from "./session-ui.js";
 import { AUTH_URL_FILE_HINT, detectAuthEnvironment, tunnelCommand } from "./acp/auth-guide.js";
 import {
@@ -246,10 +247,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// One registry check per process, only for users who already run ACP: the
 	// notice is worth a line, never a background download.
 	let acpUpdateNoticeChecked = false;
-	// Warn-once-per-process flags for the missing-agy-CLI toast and the
-	// too-old-agy version gate (both stream-json).
+	// Warn-once-per-process flags for the missing-agy-CLI toast, the
+	// too-old-agy version gate (both stream-json), and the soft login hint.
 	let agyMissingWarned = false;
 	let agyVersionWarned = false;
+	let agyAuthHintWarned = false;
 	// One-time digest-default migration guard (issue #25): runs once per factory.
 	let digestMigrationRan = false;
 	// OAuth URL capture: the server hands the login URL only to the
@@ -799,6 +801,15 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			} catch (err) {
 				fileLog.log("digest-default-migration", { error: String(err) }, "warn");
 			}
+		}
+		// Soft, once-per-process login hint: newer agy keeps tokens in the OS
+		// credential store, so marker-file absence is a hint, not proof.
+		if (!agyAuthHintWarned && isAgyInstalled(binary) && !hasAntigravityAuthMetadata()) {
+			agyAuthHintWarned = true;
+			const authHint =
+				"No Antigravity credentials found on this machine. Run `agy acp --login` before selecting an antigravity model (a keyring-only login may leave no credential files, in which case ignore this).";
+			rawFileLog("auth-metadata", { found: false }, "warn");
+			if (!ui.notify(authHint, "warning")) console.error(`[antigravity-bridge] ${authHint}`);
 		}
 		// Version gate: an agy older than MIN_AGY_VERSION fails turns with raw stream errors.
 		if (!agyVersionWarned && isAgyInstalled(binary)) {
