@@ -36,6 +36,7 @@ import type { DriverActivity, TurnDriver, TurnHandle, TurnOutcome } from "./driv
 import { SubagentRoster } from "./subagent-roster.js";
 import { clampOverflowUsage, toPiUsage } from "./stream-events.js";
 import { mapAgyToolToNative } from "./native-tools.js";
+import { ACP_MUTATING_TOOLS } from "./native-fileops.js";
 import { isAcpCapableModel, parseModelEngine, toAgyEffort, type AgyModelEntry } from "./models.js";
 import { SessionStore } from "./sessions.js";
 import { loadConfig } from "./config.js";
@@ -239,6 +240,9 @@ export interface NativeDisplayEvent {
 	 *  extension resolve the polled pi tool via the escalation registry. */
 	callId?: string;
 	path?: string;
+	/** Search target of a search-class native call (grep pattern, web
+	 *  query); read and command calls leave it undefined. */
+	query?: string;
 	command?: string;
 	output?: string;
 	diff?: string;
@@ -404,11 +408,14 @@ function emitToolUse(
 	stream.end();
 }
 
-/** ACP edit-class tool names that carry a file-path arg and land the file on
- *  disk (observed live: edit_file, create_file). Read/execute tools also
- *  match the arg-shape heuristic but produce no diff (unchanged content), so
- *  the gate avoids mislabeling them as edits. */
-const ACP_EDIT_TOOLS = new Set(["edit_file", "create_file", "write_to_file"]);
+/** ACP tool names that carry a file-path arg and land the file on disk.
+ *  Shared with the compaction fileOps classification (native-fileops.ts),
+ *  so the diff gate and the <modified-files> list agree on what an edit is. */
+const ACP_EDIT_TOOLS = ACP_MUTATING_TOOLS;
+
+/** agy ACP tools that read a file's content; the only native calls whose
+ *  path belongs in the compaction read list (#32). */
+const ACP_READ_TOOLS = new Set(["read_file", "view_file"]);
 
 export function consumeActivity(
 	stream: AssistantMessageEventStream,
@@ -478,12 +485,21 @@ function callIdArg(args: Record<string, unknown>): string | undefined {
 	return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
-/** File-path argument of an ACP edit tool (observed: `file_path`); other
- *  tool kinds (execute, read) don't carry one. Returns undefined for
- *  non-edit tools. */
-function acpEditFileArg(args: Record<string, unknown>): string | undefined {
+/** File-path argument of an ACP tool call (observed: `file_path` on edits,
+ *  `AbsolutePath` on view_file). Returns undefined when no path-like arg
+ *  exists. */
+function acpFileArg(args: Record<string, unknown>): string | undefined {
 	for (const [k, v] of Object.entries(args)) {
 		if (typeof v === "string" && v.trim() && /file|path/i.test(k)) return v;
+	}
+	return undefined;
+}
+
+/** Search-target argument of an ACP search call (observed: grep_search's
+ *  `pattern`, search-family `query`). Returns undefined for other calls. */
+function acpQueryArg(args: Record<string, unknown>): string | undefined {
+	for (const [k, v] of Object.entries(args)) {
+		if (typeof v === "string" && v.trim() && /query|pattern/i.test(k)) return v;
 	}
 	return undefined;
 }
@@ -498,7 +514,7 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 			//      output the stream-json engine produces, one readFileSync.
 			if (feats.engine === "acp") {
 				const d = activity.diff;
-				const editFile = ACP_EDIT_TOOLS.has(activity.name) ? acpEditFileArg(activity.args) : undefined;
+				const editFile = ACP_EDIT_TOOLS.has(activity.name) ? acpFileArg(activity.args) : undefined;
 				const file = d?.path ?? (editFile ? (path.isAbsolute(editFile) ? editFile : path.resolve(cwd, editFile)) : undefined);
 				let diffText = d ? formatInlineDiff(d.oldText ?? "", d.newText) : undefined;
 				if (!d && file) {
@@ -511,10 +527,18 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 					diffText = diffCtx.diffEdit(file, disk).text;
 				}
 				const command = ["CommandLine", "command_line", "command"].map((k) => activity.args[k]).find((v): v is string => typeof v === "string" && v.length > 0);
+				// Read/search calls carry no diff; capture their target so the
+				// entry keeps the path/query and the compaction fileOps (#32)
+				// can list what agy read. Allowlist beats arg shape: a rename
+				// degrades to no capture, while shape-matching would list
+				// directories and command working dirs as read files.
+				const query = !d && !editFile && !command ? acpQueryArg(activity.args) : undefined;
+				const readArg = !d && !editFile && !command && !query && ACP_READ_TOOLS.has(activity.name) ? acpFileArg(activity.args) : undefined;
+				const readPath = readArg ? (path.isAbsolute(readArg) ? readArg : path.resolve(cwd, readArg)) : undefined;
 				let displayed = false;
 				try {
 					if (feats.onNativeEvent) {
-						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: file, command, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
+						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: file ?? readPath, query, command, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
 						displayed = true;
 					}
 				} catch { /* A stale renderer must never fail the model turn. */ }
@@ -633,7 +657,18 @@ async function runTurnDriver(
 	// Continuation: resolve parked round-trips from pi's toolResult messages,
 	// then re-attach to the still-running agy turn. No new user event is sent:
 	// agy receives the result via the bridge's MCP HTTP response.
-	const results = collectToolResults(context.messages, deps.roundTrips.pendingIds);
+	// Ephemeral passes (summaries, cache warming) and post-rotation handoff
+	// passes with no live turn to reattach to never continue (#33): a stale
+	// pending toolResult would let a throwaway caller consume the live turn,
+	// or let the digest dispatch settle quietly over a stale escalated ack
+	// instead of shipping the handoff.
+	const handoffPending =
+		!isEphemeral && !existing?.conversationId && deps.pendingCompactionHandoff?.has(key) === true;
+	const collectibleIds =
+		isEphemeral || (handoffPending && !deps.driver.activeHandle)
+			? []
+			: deps.roundTrips.pendingIds;
+	const results = collectToolResults(context.messages, collectibleIds);
 	const isContinuation = results.length > 0;
 	// Escalated calls answer through bridge_poll_result, not through an agy
 	// turn waiting on the park, so note them before resolving.
@@ -681,6 +716,11 @@ async function runTurnDriver(
 	// that survives its first pass is only findable here. Claims are
 	// single-use; entries stay pollable for a late model poll.
 	let redeliveryConversation: string | undefined;
+	// A strand redelivery into a conversation other than the current binding
+	// is a side trip: the answer belongs where the question was asked. The
+	// settle must keep the fresh record - the recreate check below must not
+	// read this as a mid-turn conversation recreation (#33).
+	let redeliverySideTrip = false;
 	const collectStranded = (): LateToolResult[] =>
 		deps.roundTrips.claimAllUndelivered().map((view) => {
 			redeliveryConversation ??= view.conversationId;
@@ -810,6 +850,8 @@ async function runTurnDriver(
 		// instead — claiming here would eat the post-outcome recovery.
 		// Ephemeral turns never claim: see the S1 note on the late path above.
 		if (!isEphemeral) late.push(...collectStranded());
+		redeliverySideTrip =
+			redeliveryConversation !== undefined && redeliveryConversation !== existing?.conversationId;
 		if (isContinuation && late.length === 0) {
 			if (escalatedNames.length === 0) {
 				deps.log?.("turn-error", { reason: "tool-result-no-active-turn" }, "warn");
@@ -971,11 +1013,16 @@ async function runTurnDriver(
 		// digest once even with config.digest off: the rotated-away
 		// conversation never saw it, and a tail-seeded fresh conversation holds
 		// nothing.
+		// A late delivery into a conversation agy already holds stays digest-less
+		// (the digest would re-send context agy has); into a fresh conversation
+		// (post-preempt rotation, #33) the late prompt is the FIRST thing agy
+		// sees, so the digest must ship with it.
+		const digestSkipsLate = late.length > 0 && Boolean(existing?.conversationId);
 		const digestGate =
-			late.length === 0 &&
+			!digestSkipsLate &&
 			(config.digest || compactedRotation || retryRotation || compactionHandoff || compactionResume);
 		if (!digestGate) {
-			gateClosedBy = late.length > 0 ? "late" : "config";
+			gateClosedBy = digestSkipsLate ? "late" : "config";
 		}
 		let digestRes: DigestResult | undefined;
 		if (digestGate && !runTruncated) {
@@ -1125,10 +1172,19 @@ async function runTurnDriver(
 						};
 					})()
 				: undefined;
+		// Late delivery keeps the context-free framing only when agy already
+		// holds the conversation; a fresh conversation gets the full composition
+		// (system prompt + digest) with the late results appended (#33).
+		const freshLate = late.length > 0 && !existing?.conversationId;
+		const composedPrompt = buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt);
 		const fullPrompt =
-			late.length > 0
+			late.length > 0 && !freshLate
 				? buildLateResultPrompt(late, deliveredPrompt || undefined)
-				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt);
+				: freshLate
+					? composedPrompt
+						? `${composedPrompt}\n\n${buildLateResultPrompt(late)}`
+						: buildLateResultPrompt(late)
+					: composedPrompt;
 		try {
 			handle = await deps.driver.run({
 				cwd,
@@ -1428,8 +1484,12 @@ async function runTurnDriver(
 		// #1). The recreation turn itself is past the gate, so it is the
 		// documented residual; recovery starts on the next turn.
 		if (existing?.conversationId && outcome.conversationId !== existing.conversationId) {
-			store.delete(key);
-			stagedAgentByConversation.delete(existing.conversationId);
+			if (redeliverySideTrip && outcome.conversationId === redeliveryConversation) {
+				deps.log?.("redelivery-side-trip", { conversation: outcome.conversationId, key }, "info");
+			} else {
+				store.delete(key);
+				stagedAgentByConversation.delete(existing.conversationId);
+			}
 		} else if (outcome.status === "OK" && !outcome.aborted && !notice) {
 			if (rotationGuardArmed()) {
 				// S2/S3 (upstream 1.13.0): a session rotation landed while this
